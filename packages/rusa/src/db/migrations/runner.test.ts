@@ -122,6 +122,7 @@ describe("Database Migration System", () => {
       "0067_push_device_tokens",
       "0068_actor_inbox_delivered_index",
       "0069_mesh_chat_pair_ts_index",
+      "0070_capability_grant_delegation",
     ]);
 
     const tableNames = (
