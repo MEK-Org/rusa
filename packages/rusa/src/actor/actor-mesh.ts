@@ -2439,11 +2439,16 @@ export class ActorMesh {
       }
     }
 
-    // A run that selected nothing armed no head and owes no selected-work
-    // retry, so without this nothing brings back a ready head it started
-    // with until an unrelated wake (#1359).
-    if (outcome.successful !== false && selectedIds.length === 0) {
-      this.recoverUnselectedReadyHeads(actorId, startReadyHeads, outcome.runId);
+    // Ready-head attention the run started with and did not select armed no
+    // head and owes no selected-work retry, so without this nothing brings it
+    // back until an unrelated wake (#1359). That holds whether the run
+    // selected nothing or selected only other work, such as a message.
+    if (outcome.successful !== false) {
+      this.recoverUnselectedReadyHeads(
+        actorId,
+        startReadyHeads.filter((id) => !selectedIds.includes(id)),
+        outcome.runId
+      );
     }
   }
 
@@ -2454,6 +2459,9 @@ export class ActorMesh {
    * The attention counts as stranded while its entry is unhandled and its head
    * is still ready, unsnoozed and owned by this actor: a run that handled the
    * entry, snoozed or closed the head, or handed it off leaves nothing here.
+   * Attention the actor could not have selected is not stranded either: an
+   * entry exhausted by the selected-work retry, whose parent has already been
+   * told, or ordinary attention held while a voice session is active.
    * The first such return wakes the actor once; the second tells its parent
    * and adds no wake, so a provider that keeps returning before any tool call
    * cannot loop. The entry stays unhandled and selectable either way.
@@ -2470,10 +2478,14 @@ export class ActorMesh {
       return;
     }
     const stranded: Array<{ entryId: string; obligationId: string }> = [];
+    const exhausted = this.exhaustedInboxEntryIds(actorId, startEntryIds);
+    const voiceHeld = this.isVoiceSessionActive(actorId);
     for (const entryId of startEntryIds) {
       const entry = inboxStore.read(actorId, entryId);
       const obligationId = entry?.payload.obligationId;
       if (!entry || entry.handledAt || typeof obligationId !== "string") continue;
+      if (exhausted.has(entryId)) continue;
+      if (voiceHeld && entry.payload.priority !== "responsive") continue;
       let head: Obligation | null;
       try {
         head = obligations.get(obligationId);
