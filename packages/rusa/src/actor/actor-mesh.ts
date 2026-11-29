@@ -307,6 +307,8 @@ export interface MeshObligationPort {
   ): Array<{ prerequisiteId: string; status: ObligationStatus }>;
   /** The latest reassignment's message (#947), carried on ready-head attention. */
   latestReassignment?(id: string): ObligationReassignment | null;
+  /** Each owner's current rank-1 ready head, in `listOwned` order (#1359). */
+  readyHeadRecords?(): Iterable<{ ownerId: string; headId: string; responsive: boolean }>;
 }
 
 /**
@@ -1065,6 +1067,22 @@ export class ActorMesh {
    * so its head attention lands at once (#1071).
    */
   private readonly actorsInRun = new Set<string>();
+  /**
+   * The unhandled ready-head attention each actor's run started with (#1359).
+   * A successful return is judged against this set only, entry by entry, so
+   * attention that arrived mid-run, which wakes the actor on its own, is never
+   * counted here.
+   */
+  private readonly runStartReadyHeadEntries = new Map<string, readonly string[]>();
+  /**
+   * Consecutive successful returns that left a ready head's attention
+   * unselected, per actor and entry (#1359): the first earns one follow-up run,
+   * the second tells the parent, and later ones add nothing. A return that
+   * selects the entry, or leaves nothing stranded, starts its count over.
+   * Process-local, since boot reconciliation re-nudges unhandled work after a
+   * restart anyway.
+   */
+  private readonly unselectedReadyHeadReturns = new Map<string, Map<string, number>>();
   /**
    * Ready-head churn observed while an actor is mid-run, collapsed at run end
    * into the single net transition (#1645 follow-up, operator 2026-08-30).
@@ -2001,6 +2019,20 @@ export class ActorMesh {
     this.actorsInRun.add(actorId);
     this.runHeadNet.delete(actorId);
     this.runResponsiveReadyAttention.delete(actorId);
+    // A failed read only forgoes the #1359 follow-up; it must not fail a start.
+    try {
+      this.runStartReadyHeadEntries.set(
+        actorId,
+        this.unhandledInboxEntries(actorId)
+          .filter((entry) => entry.payload.type === "obligation.ready_head")
+          .map((entry) => entry.id)
+      );
+    } catch (err) {
+      this.runStartReadyHeadEntries.delete(actorId);
+      this.log(
+        `ready-head attention at run start for ${actorId} could not be read: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   }
 
   /**
@@ -2347,6 +2379,8 @@ export class ActorMesh {
     // still this run's, and attention arriving meanwhile is buffered with the
     // rest of this run's and flushed with it.
     const selectedIds = [...this.selectedInboxEntries(actorId)];
+    const startReadyHeads = this.runStartReadyHeadEntries.get(actorId);
+    this.runStartReadyHeadEntries.delete(actorId);
     const runState = this.headClosureRuns.get(actorId);
     // A failed run is not a return the actor chose, so it keeps the ordinary
     // failure route below rather than a closure rejection.
@@ -2408,6 +2442,150 @@ export class ActorMesh {
         }
       }
     }
+
+    // A run that selected nothing armed no head, owes no selected-work retry
+    // and marked nothing handled, so nothing brings its ready head back until
+    // an unrelated wake (#1359). A run that selected anything is already
+    // covered: unhandled selected work earns the retry above, and each
+    // mark_handled that leaves work unhandled wakes the actor again.
+    if (outcome.successful !== false) {
+      if (selectedIds.length > 0) this.unselectedReadyHeadReturns.delete(actorId);
+      else this.recoverUnselectedReadyHeads(actorId, startReadyHeads, outcome.runId);
+    }
+  }
+
+  /**
+   * One follow-up for a successful run that selected nothing while ready-head
+   * attention it started with still names its head (#1359).
+   *
+   * The attention counts as stranded while its entry is unhandled and its
+   * obligation is still this actor's current head: a run that handled the
+   * entry, snoozed or closed the head, or handed it off leaves nothing here.
+   * Neither does a head that a higher-ranked one demoted: transition entries
+   * are never retired when the head moves, so its older entry stays unhandled,
+   * but deferring it is the queue's own order, and when it becomes the head
+   * again its fresh transition entry wakes the actor. For the same reason
+   * `obligation.ready_responsive` attention is out of scope: it is written
+   * only for responsive work behind the head (#531), so it never names the
+   * current head, and the same transition entry covers it once it does.
+   * An entry exhausted by the selected-work retry is not stranded either:
+   * its parent has already been told and selection refuses it.
+   * The first such return wakes the actor once; the second tells its parent
+   * and adds no wake, so a provider that keeps returning before any tool call
+   * cannot loop. The entry stays unhandled and selectable either way.
+   *
+   * The count starts over only on a definite answer: a run that selected
+   * something, or attention that is no longer stranded. A return this cannot
+   * judge keeps it: an unread run-start snapshot or head, or an active voice
+   * session, which holds the follow-up wake and whose end re-nudges held work.
+   */
+  private recoverUnselectedReadyHeads(
+    actorId: string,
+    startEntryIds: readonly string[] | undefined,
+    runId: string | undefined
+  ): void {
+    const inboxStore = this.inboxStore;
+    const obligations = this.obligations;
+    // A mesh that cannot read heads cannot tell a stranded head from a
+    // demoted one, so it adds no wake rather than a possibly wrong one. A run
+    // that outlived its actor's retirement leaves nothing to count.
+    if (!inboxStore || !obligations?.readyHeadRecords || !this.isActiveActor(actorId)) {
+      this.unselectedReadyHeadReturns.delete(actorId);
+      return;
+    }
+    if (startEntryIds === undefined || this.isVoiceSessionActive(actorId)) return;
+    const candidates: Array<{ entryId: string; obligationId: string }> = [];
+    const exhausted = this.exhaustedInboxEntryIds(actorId, startEntryIds);
+    for (const entryId of startEntryIds) {
+      const entry = inboxStore.read(actorId, entryId);
+      const obligationId = entry?.payload.obligationId;
+      if (!entry || entry.handledAt || typeof obligationId !== "string") continue;
+      if (exhausted.has(entryId)) continue;
+      candidates.push({ entryId, obligationId });
+    }
+    let currentHeadId: string | null = null;
+    if (candidates.length > 0) {
+      try {
+        for (const record of obligations.readyHeadRecords()) {
+          if (this.resolveThreadId(record.ownerId) === actorId) {
+            currentHeadId = record.headId;
+            break;
+          }
+        }
+      } catch (err) {
+        this.log(
+          `ready head for ${actorId} could not be read after its run returned: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return;
+      }
+    }
+    // Rank 1 is ready, unsnoozed and owned by this actor by construction.
+    const stranded = candidates.filter((item) => item.obligationId === currentHeadId);
+    if (stranded.length === 0) {
+      this.unselectedReadyHeadReturns.delete(actorId);
+      return;
+    }
+
+    const prior = this.unselectedReadyHeadReturns.get(actorId);
+    const counts = new Map<string, number>();
+    for (const { entryId } of stranded) counts.set(entryId, (prior?.get(entryId) ?? 0) + 1);
+    this.unselectedReadyHeadReturns.set(actorId, counts);
+
+    const obligationIds = stranded.map((item) => item.obligationId);
+    this.recordEvent({
+      kind: "run_returned_without_selection",
+      actorId,
+      detail: `Run returned successfully without selecting ready head attention: ${obligationIds.join(", ")}`,
+      payload: JSON.stringify({
+        runId: runId ?? null,
+        obligationIds,
+        entryIds: stranded.map((item) => item.entryId),
+      }),
+    });
+    this.log(
+      `run of ${actorId} returned without selecting ready head attention: ${obligationIds.join(", ")}`
+    );
+
+    if (stranded.some((item) => counts.get(item.entryId) === 1)) {
+      // Not awaited: this run's end must not wait on the run after it.
+      this.wake(actorId, "unselected ready head retry");
+    }
+    const escalated = stranded.filter((item) => counts.get(item.entryId) === 2);
+    if (escalated.length > 0) this.escalateUnselectedReadyHeads(actorId, escalated, runId);
+  }
+
+  private escalateUnselectedReadyHeads(
+    actorId: string,
+    stranded: ReadonlyArray<{ entryId: string; obligationId: string }>,
+    runId: string | undefined
+  ): void {
+    const parentId = this.actors.get(actorId)?.parentId;
+    if (!parentId || !this.isActiveActor(parentId)) {
+      this.log(
+        `run of ${actorId} again returned without selecting ready head attention; no active parent to tell`
+      );
+      return;
+    }
+    const lines = stranded
+      .map((item) => `- Head obligation ${item.obligationId} (inbox entry ${item.entryId})`)
+      .join("\n");
+    const note =
+      `[ready head unselected] Child ${actorId} returned successfully twice without selecting anything while ready head attention it started with was unhandled. The mesh gave it one follow-up run and will not wake it again for this:\n${lines}\n\n` +
+      "The heads are still ready and their attention unhandled; the child will see them on its next wake. A provider that returns before making any tool call looks like this. First check whether the child's recent runs had their inbox tools; if they did, remind it to select ready heads and close, snooze or hand them off.";
+    this.deliverMechanicalInboxNotice(
+      parentId,
+      note,
+      actorId,
+      { runId: runId ?? actorId, actorId, status: "unselected_ready_head" },
+      // Keyed on the run, like exhausted work: an entry that strands again
+      // after a selecting run reset its count must reach the parent again.
+      runId
+        ? `unselected-ready-head:${actorId}:${runId}`
+        : `unselected-ready-head:${actorId}:${stranded
+            .map((item) => item.entryId)
+            .sort()
+            .join(",")}`
+    );
   }
 
   /**
@@ -2617,6 +2795,7 @@ export class ActorMesh {
   abandonInboxRun(actorId: string): Promise<void> | undefined {
     actorId = this.resolveThreadId(actorId);
     this.selectedInboxEntryIds.delete(actorId);
+    this.runStartReadyHeadEntries.delete(actorId);
     this.clearActiveInterruption(actorId);
     this.headClosureRuns.delete(actorId);
     return this.flushRunAttention(actorId);
@@ -5137,8 +5316,9 @@ export class ActorMesh {
     });
     if (record) this.runRetireCleanups(record);
     this.lifecycles.delete(id);
-    // Per-actor model-class bookkeeping dies with the actor.
+    // Per-actor model-class and #1359 return bookkeeping die with the actor.
     this.reportedModelClassFailures.delete(id);
+    this.unselectedReadyHeadReturns.delete(id);
     this.log(`retired ${id}`);
   }
 

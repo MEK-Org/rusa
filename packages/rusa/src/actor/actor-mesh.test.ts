@@ -16983,7 +16983,13 @@ describe("ready-head attention while the owner is only queued (#1071)", () => {
 
   type QueueKind = "capacity" | "pacing";
 
-  function harness(queue: QueueKind | "none") {
+  function harness(
+    queue: QueueKind | "none",
+    ports: Pick<
+      Parameters<typeof setup>[0] & object,
+      "completedFocusEntryCounts" | "isVoiceSessionActive"
+    > = {}
+  ) {
     const db = new Database(":memory:");
     runMigrations(db);
     let clock = Date.parse("2026-10-15T00:00:00.000Z");
@@ -17002,12 +17008,16 @@ describe("ready-head attention while the owner is only queued (#1071)", () => {
     };
 
     const fixture = setup({
+      ...ports,
       inboxStore: inbox,
       maxConcurrent: queue === "capacity" ? 1 : 4,
       obligations: {
         findLiveByExternalRef: (ref) => repo.findLiveByExternalRef(ref),
         get: (id) => repo.get(id),
         latestReassignment: (id) => repo.latestReassignment(id),
+        listDirectChildEdges: (parentId) => repo.listDirectChildEdges(parentId),
+        listPrerequisiteEdges: (dependentId) => repo.listPrerequisiteEdges(dependentId),
+        readyHeadRecords: () => repo.readyHeadRecords(),
       },
       providerGate:
         queue === "pacing"
@@ -17171,6 +17181,7 @@ describe("ready-head attention while the owner is only queued (#1071)", () => {
       settle,
       handleFirstEpisode,
       queueOwner,
+      logs: fixture.logs,
       advanceClock: (ms: number) => {
         clock += ms;
       },
@@ -17247,11 +17258,14 @@ describe("ready-head attention while the owner is only queued (#1071)", () => {
     if (queue === "capacity") expect(h.blocker.pending()).toBe(1);
 
     // The cancelled queue's lifecycle has ended, and so has the responsive
-    // run: neither adds a second row for the same episode.
+    // run, which handled the episode's row: neither adds a second row for the
+    // same episode, nor a further start. (A run returning without selecting
+    // its ready head would earn one follow-up start instead, #1359.)
+    h.inbox.markHandled(h.owner, [fresh()[0].id]);
     h.owned.releaseAll();
     h.blocker.releaseAll();
     await h.settle();
-    expect(fresh()).toHaveLength(1);
+    expect(fresh()).toHaveLength(0);
     expect(h.rowsFor(parentId)).toHaveLength(2);
     expect(h.starts.map((start) => start.responsive)).toEqual([true]);
     expect(h.mesh.activeRunState(h.owner)).toBeNull();
@@ -17366,6 +17380,319 @@ describe("ready-head attention while the owner is only queued (#1071)", () => {
     h.owned.releaseAll();
     await h.settle();
     h.db.close();
+  });
+
+  describe("a successful return that selected nothing while its ready head waited (#1359)", () => {
+    /** A responsive cron obligation, completed once, re-readied for an idle owner. */
+    async function reReadiedResponsiveCron(h: ReturnType<typeof harness>) {
+      const recurring = h.repo.create({
+        ownerId: h.owner,
+        title: "Quota reading",
+        recurrence: { policy: "cron", cronExpr: "0 3 * * *" },
+        responsive: true,
+        creatorId: TEST_USER_ID,
+      });
+      await h.handleFirstEpisode(recurring.id);
+      h.repo.setTerminalStatus(recurring.id, "done", "read", null, h.owner);
+      h.advanceClock(3 * 60 * 60 * 1000);
+      h.repo.wakeScheduled(recurring.id, "system:mesh");
+      expect(h.repo.get(recurring.id)?.status).toBe("ready");
+      await h.settle();
+      expect(h.starts.map((start) => start.responsive)).toEqual([true]);
+      expect(h.starts[0].unhandled).toContain(recurring.id);
+      return recurring.id;
+    }
+
+    const parentNotices = (h: ReturnType<typeof harness>) =>
+      h.inbox
+        .list("root", { status: "all", limit: 100 })
+        .entries.filter((entry) => entry.payload.status === "unselected_ready_head");
+    const recordedReturn = (h: ReturnType<typeof harness>) =>
+      h.logs.some((line) => line.includes("returned without selecting"));
+
+    /** Select and handle one entry the way the inbox MCP server does. */
+    const selectAndHandle = (h: ReturnType<typeof harness>, entryId: string) => {
+      h.mesh.selectInboxEntries(h.owner, [entryId]);
+      h.inbox.markHandled(h.owner, [entryId], undefined, "answered");
+      // Production's inbox server calls this on every mark_handled (`onHandled`).
+      h.mesh.inboxHandled(h.owner);
+    };
+
+    it("gives the stranded ready head one more run, then tells the parent", async () => {
+      const h = harness("none");
+      const recurringId = await reReadiedResponsiveCron(h);
+
+      // The activation run returns success having made no tool call.
+      h.owned.releaseAll();
+      await h.settle();
+
+      // No unrelated wake arrives, yet the owner runs again with the head.
+      expect(h.starts).toHaveLength(2);
+      expect(h.starts[1].unhandled).toContain(recurringId);
+      expect(
+        h.logs.some(
+          (line) => line.includes("returned without selecting") && line.includes(recurringId)
+        )
+      ).toBe(true);
+      expect(parentNotices(h)).toEqual([]);
+
+      // A second no-op return over the same attention is not retried again:
+      // the parent hears about it instead.
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(2);
+      const notices = parentNotices(h);
+      expect(notices).toHaveLength(1);
+      expect(String(notices[0].payload.note)).toContain(recurringId);
+      expect(notices[0].payload.actorId).toBe(h.owner);
+      // The attention stays unhandled and selectable for the owner's next run.
+      expect(h.rowsFor(recurringId).filter((entry) => entry.handledAt === null)).toHaveLength(1);
+      expect(h.mesh.hasOnlyExhaustedWork(h.owner)).toBe(false);
+      h.db.close();
+    });
+
+    it.each([
+      [
+        "snoozes",
+        (h: ReturnType<typeof harness>, id: string) =>
+          h.repo.writeSnooze(id, "2026-10-16T00:00:00.000Z", h.owner),
+      ],
+      [
+        "completes",
+        (h: ReturnType<typeof harness>, id: string) =>
+          h.repo.setTerminalStatus(id, "done", "read", null, h.owner),
+      ],
+      [
+        "handles the attention of",
+        (h: ReturnType<typeof harness>, id: string) => {
+          const [row] = h.rowsFor(id).filter((entry) => entry.handledAt === null);
+          h.inbox.markHandled(h.owner, [row.id]);
+        },
+      ],
+    ] as const)("adds no wake when the run %s the head without selecting", async (_label, act) => {
+      const h = harness("none");
+      const recurringId = await reReadiedResponsiveCron(h);
+
+      act(h, recurringId);
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(1);
+      expect(parentNotices(h)).toEqual([]);
+      h.db.close();
+    });
+
+    /** An ordinary head and a direct message delivered together to an idle owner. */
+    async function messageWithOrdinaryHead(h: ReturnType<typeof harness>) {
+      const head = h.repo.create({
+        ownerId: h.owner,
+        title: "Ordinary head",
+        creatorId: TEST_USER_ID,
+      });
+      h.mesh.sendMessage(h.owner, "a direct question", "root");
+      await h.settle();
+      expect(h.starts.map((start) => start.responsive)).toEqual([false]);
+      const unhandled = h.inbox.list(h.owner, { status: "unhandled" }).entries;
+      const message = unhandled.find((entry) => entry.payload.type === "mesh.message");
+      const attention = unhandled.find((entry) => entry.payload.obligationId === head.id);
+      expect(message).toBeDefined();
+      expect(attention?.payload.type).toBe("obligation.ready_head");
+      return { headId: head.id, messageId: message?.id ?? "", attentionId: attention?.id ?? "" };
+    }
+
+    it("leaves runs that select and answer messages to the handled-entry follow-up", async () => {
+      // The steward's pinned case: a message-woken actor answers and returns
+      // while an ordinary head sits ready. Its mark_handled already wakes it
+      // again because work remains, so the rule records nothing, even when
+      // two runs in a row each answer a message and defer the head.
+      const h = harness("none");
+      const { headId, messageId } = await messageWithOrdinaryHead(h);
+
+      selectAndHandle(h, messageId);
+      h.mesh.sendMessage(h.owner, "a second question", "root");
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(2);
+      expect(h.starts[1].unhandled).toContain(headId);
+
+      const second = h.inbox
+        .list(h.owner, { status: "unhandled" })
+        .entries.find((entry) => entry.payload.type === "mesh.message");
+      expect(second).toBeDefined();
+      selectAndHandle(h, second?.id ?? "");
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(3);
+      expect(h.starts[2].unhandled).toEqual([headId]);
+      expect(recordedReturn(h)).toBe(false);
+      expect(parentNotices(h)).toEqual([]);
+      h.db.close();
+    });
+
+    it("starts the count over after a selecting run, and can tell the parent again", async () => {
+      // Two unselected returns in a row tell the parent. A run that selects
+      // anything shows the actor has its inbox tools, so the count starts over
+      // and a later pair of strands reaches the parent again.
+      const h = harness("none");
+      const { headId, messageId } = await messageWithOrdinaryHead(h);
+
+      // 1-2. Two runs select nothing: one follow-up, then the first notice.
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(2);
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(2);
+      expect(parentNotices(h)).toHaveLength(1);
+
+      // 3. A later run answers the message; its mark_handled wakes it again.
+      h.mesh.sendMessage(h.owner, "nudge", "root");
+      await h.settle();
+      expect(h.starts).toHaveLength(3);
+      selectAndHandle(h, messageId);
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(4);
+      expect(parentNotices(h)).toHaveLength(1);
+
+      // 4. That run selects nothing: the count started over, so it earns a
+      // follow-up rather than a notice...
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(5);
+      expect(h.starts.at(-1)?.unhandled).toContain(headId);
+      expect(parentNotices(h)).toHaveLength(1);
+
+      // 5. ...and a second unselected return reaches the parent again.
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(5);
+      expect(parentNotices(h)).toHaveLength(2);
+      h.db.close();
+    });
+
+    it("adds no wake when the run selected the head itself", async () => {
+      // Selected head attention belongs to the selected-work retry and strict
+      // head closure, not to this rule.
+      const h = harness("none");
+      const { headId, attentionId, messageId } = await messageWithOrdinaryHead(h);
+
+      h.mesh.selectInboxEntries(h.owner, [messageId, attentionId]);
+      h.repo.setTerminalStatus(headId, "done", "finished", null, h.owner);
+      h.inbox.markHandled(h.owner, [messageId, attentionId], undefined, "answered and finished");
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(1);
+      expect(parentNotices(h)).toEqual([]);
+      expect(recordedReturn(h)).toBe(false);
+      h.db.close();
+    });
+
+    it("adds no wake for exhausted attention", async () => {
+      // Attention already exhausted by the selected-work retry has been
+      // reported, and selecting it is refused, so a follow-up would be futile.
+      const counts = new Map<string, number>();
+      const h = harness("none", { completedFocusEntryCounts: () => counts });
+      const { attentionId } = await messageWithOrdinaryHead(h);
+      counts.set(attentionId, 2);
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(1);
+      expect(parentNotices(h)).toEqual([]);
+      h.db.close();
+    });
+
+    it.each([
+      ["an ordinary", false],
+      ["a responsive", true],
+    ] as const)("holds its count while a voice session holds %s head's wake", async (_label, responsive) => {
+      // Run manager holds a follow-up for seen work while a voice session is
+      // active, and the session's end re-nudges held work, so the rule adds no
+      // wake then; the count it had stands rather than starting over.
+      let voice = false;
+      const h = harness("none", { isVoiceSessionActive: () => voice });
+      if (responsive) await reReadiedResponsiveCron(h);
+      else await messageWithOrdinaryHead(h);
+
+      // 1. A no-op return earns the one follow-up.
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(2);
+
+      // 2. The next no-op return happens during a voice session: nothing.
+      voice = true;
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(2);
+      expect(parentNotices(h)).toEqual([]);
+
+      // 3. After the session, the next no-op return is the second in the
+      // count: the parent is told and no further follow-up is added.
+      voice = false;
+      h.mesh.sendMessage(h.owner, "after the call", "root");
+      await h.settle();
+      expect(h.starts).toHaveLength(3);
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(3);
+      expect(parentNotices(h)).toHaveLength(1);
+      h.db.close();
+    });
+
+    it("counts only the owner's current head, not one a higher-priority head demoted", async () => {
+      // Entries are appended per head transition and none is retired when the
+      // head moves, so a demoted head's older entry stays unhandled while that
+      // obligation is still ready. Leaving it is correct prioritisation: when
+      // the new head clears, the demoted one gets a fresh transition entry.
+      const h = harness("none");
+      const demoted = h.repo.create({
+        ownerId: h.owner,
+        title: "Ordinary head, later demoted",
+        creatorId: TEST_USER_ID,
+      });
+      await h.settle();
+      expect(h.starts).toHaveLength(1);
+      expect(h.starts[0].unhandled).toEqual([demoted.id]);
+
+      // Mid-run, a responsive obligation becomes the owner's head.
+      const head = h.repo.create({
+        ownerId: h.owner,
+        title: "Responsive head",
+        responsive: true,
+        creatorId: TEST_USER_ID,
+      });
+      expect(h.repo.readyHeads().get(h.owner)).toBe(head.id);
+
+      // The run returns without selecting the demoted head's entry. The new
+      // head's own transition entry is what wakes the owner, once.
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(2);
+      expect(h.starts[1].unhandled).toEqual(expect.arrayContaining([demoted.id, head.id]));
+      expect(recordedReturn(h)).toBe(false);
+
+      // Two returns that leave the current head unselected earn its one
+      // follow-up and then a parent notice naming the head alone.
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(3);
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.starts).toHaveLength(3);
+      const notices = parentNotices(h);
+      expect(notices).toHaveLength(1);
+      expect(String(notices[0].payload.note)).toContain(head.id);
+      expect(String(notices[0].payload.note)).not.toContain(demoted.id);
+      h.db.close();
+    });
   });
 });
 

@@ -3269,6 +3269,9 @@ async function composeStart(
         getRepositories().obligations.listPrerequisiteEdges(dependentId),
       // Ready-head attention carries the head's latest reassignment message (#947).
       latestReassignment: (id) => getRepositories().obligations.latestReassignment(id),
+      // A run that returned leaving its current head unselected gets one
+      // follow-up; the head is the repository's rank-1 derivation (#1359).
+      readyHeadRecords: () => getRepositories().obligations.readyHeadRecords(),
       // Retirement's fail-closed preflight (#191): every non-terminal obligation
       // owned in the subtree is a blocker, so `scheduled` counts alongside
       // `ready` and `waiting` — a recurrence that has not fired yet is still
