@@ -172,6 +172,11 @@ export type MeshEventKind =
   // selected head obligation (#828); payload identifies the obligation and the
   // shortfall. Its attention stays unhandled for the ordinary bounded retry.
   | "run_return_rejected"
+  // A run returned successfully without selecting anything while ready-head
+  // attention it started with was still unhandled and its head still ready
+  // (#1359); payload names the run, heads and entries. The first such return
+  // earns one follow-up run, the second a parent notice.
+  | "run_returned_without_selection"
   | "continuation_capped"
   // Capability lifecycle (design ISSUE_NUM, phase 1a): the root granted/revoked an
   // extra MCP capability to an actor. `actorId` = the grantee actor, `payload` = { grantedBy },
