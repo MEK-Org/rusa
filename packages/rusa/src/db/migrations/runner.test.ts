@@ -121,6 +121,8 @@ describe("Database Migration System", () => {
       "0066_recent_activity_history_indexes",
       "0067_push_device_tokens",
       "0068_actor_inbox_delivered_index",
+      "0069_instance_inbox_delivery",
+      "0070_instance_actor_pointers",
     ]);
 
     const tableNames = (
