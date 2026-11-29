@@ -232,8 +232,8 @@ function setup(
       inbox: inboxStore,
       actors: registry,
       actorRuns: {
-        completedFocusEntryCounts: (actorId) =>
-          opts.completedFocusEntryCounts?.(actorId) ?? new Map<string, number>(),
+        completedFocusEntryCounts: (actorId, entryIds) =>
+          opts.completedFocusEntryCounts?.(actorId, entryIds) ?? new Map<string, number>(),
       },
       grants: capabilityGrants,
       experiments: experimentEnrollments,

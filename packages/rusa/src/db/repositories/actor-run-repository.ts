@@ -63,6 +63,16 @@ interface ActorRunRow {
 export const ACTOR_RUN_OUTPUT_MAX_CHARS = 40_000;
 
 /**
+ * How far before an entry's `delivered_at` a run that selected it may have
+ * ended, as recorded. Google Chat entries take `delivered_at` from the
+ * message's `createTime` (Google's clock), and every other source uses the
+ * leader's own clock, so the count reads back this far rather than trusting
+ * the two clocks to agree. A leader clock more than this far behind Google's
+ * costs an extra bounded retry, not a lost count.
+ */
+const FOCUS_COUNT_CLOCK_SKEW_MS = 60 * 60 * 1000;
+
+/**
  * Tail-truncate `text` to at most `maxChars`, prepending a summary of truncated
  * characters. `omittedChars` counts code units already cut from the front of
  * `text` (for example, by a bounded completion), so the rendered prefix matches
@@ -261,23 +271,49 @@ export class ActorRunRepository {
   }
 
   /**
-   * Count successful completed runs by selected inbox entry for one actor.
-   * The grouped read is the durable retry budget: callers may exclude the
-   * terminal row they are currently processing so lifecycle listener ordering
-   * cannot affect whether one recovery remains.
+   * Count successful completed runs by selected inbox entry, for the given
+   * entries of one actor. The grouped read is the durable retry budget:
+   * callers may exclude the terminal row they are currently processing so
+   * lifecycle listener ordering cannot affect whether one recovery remains.
+   *
+   * Only runs that ended after the earliest of these entries was delivered
+   * are read (#1364). A run cannot select an entry before the entry exists,
+   * so the counts are the same as a scan of the actor's whole history, but
+   * the read no longer grows with it. That matters because
+   * `focus_entry_ids_json` is stored after `output`, so reading it walks
+   * each run's stored output. An entry id with no inbox row has nothing
+   * left to select and counts zero.
    */
-  completedFocusEntryCounts(actorId: string, excludeRunId?: string): ReadonlyMap<string, number> {
+  completedFocusEntryCounts(
+    actorId: string,
+    entryIds: readonly string[],
+    excludeRunId?: string
+  ): ReadonlyMap<string, number> {
+    if (entryIds.length === 0) return new Map();
+    const idsJson = JSON.stringify([...new Set(entryIds)]);
+    const earliest = this.db
+      .prepare(
+        `SELECT MIN(delivered_at) AS delivered_at
+         FROM actor_inbox_entries
+         WHERE actor_id = ? AND id IN (SELECT value FROM json_each(?))`
+      )
+      .get(actorId, idsJson) as { delivered_at: string | null } | undefined;
+    const deliveredMs = earliest?.delivered_at ? Date.parse(earliest.delivered_at) : Number.NaN;
+    if (!Number.isFinite(deliveredMs)) return new Map();
+    const endedFloor = new Date(deliveredMs - FOCUS_COUNT_CLOCK_SKEW_MS).toISOString();
     const rows = this.db
       .prepare(
         `SELECT json_each.value AS entry_id, COUNT(DISTINCT r.id) AS run_count
          FROM actor_runs r, json_each(r.focus_entry_ids_json)
          WHERE r.actor_id = ?
+           AND r.ended_at >= ?
            AND r.outcome = 'completed'
            AND r.success = 1
            AND (? IS NULL OR r.id != ?)
+           AND json_each.value IN (SELECT value FROM json_each(?))
          GROUP BY json_each.value`
       )
-      .all(actorId, excludeRunId ?? null, excludeRunId ?? null) as Array<{
+      .all(actorId, endedFloor, excludeRunId ?? null, excludeRunId ?? null, idsJson) as Array<{
       entry_id: string;
       run_count: number;
     }>;

@@ -16147,11 +16147,12 @@ describe("accountRun token accounting (#443)", () => {
         mesh as unknown as {
           completedFocusEntryCounts: (
             actorId: string,
+            entryIds: readonly string[],
             excludeRunId?: string
           ) => ReadonlyMap<string, number>;
         }
-      ).completedFocusEntryCounts = (actorId, excludeRunId) =>
-        runs.completedFocusEntryCounts(actorId, excludeRunId);
+      ).completedFocusEntryCounts = (actorId, entryIds, excludeRunId) =>
+        runs.completedFocusEntryCounts(actorId, entryIds, excludeRunId);
 
       inboxStore.append([
         { id: "old-item", actorId: "root", source: "mesh:root", payload: payload("mesh.message") },
@@ -16278,7 +16279,7 @@ describe("accountRun token accounting (#443)", () => {
         obligations: new ObligationRepository(db),
         inbox: inboxStore,
         actors,
-        actorRuns: { completedFocusEntryCounts: (actorId) => counts(actorId) },
+        actorRuns: { completedFocusEntryCounts: (actorId, entryIds) => counts(actorId, entryIds) },
         grants: capabilityGrants,
         experiments: experimentEnrollments,
       });
