@@ -536,12 +536,14 @@ the `start` component logs `slow_sync_step` at `warn` after it returns, with
 
 | `step` | What it times |
 |---|---|
-| `inbox_select_commit` | The whole selection commit, including the two steps below and the retry-budget count. |
-| `inbox_focus_resolve` | Focus resolution inside the commit. |
+| `inbox_select_commit` | The whole selection commit, including the three steps below. |
 | `focus_entry_counts` | The retry-budget count over the actor's completed runs, from every mesh caller: selection, run end and the reconcile check. |
-| `inbox_run_discipline` | The discipline notice read after the commit. |
+| `inbox_focus_resolve` | Focus resolution inside the commit: the obligation reads and the write below. |
+| `inbox_focus_record` | The selection's write transaction, inside focus resolution, including any wait for the database lock. |
 | `inbox_chat_context_mesh` | The mesh conversation read for a selected mesh message's `chatContext`. |
 | `inbox_open_questions` | The open-questions read for a human sender. |
 
-A slow `inbox_select_commit` whose inner steps are not logged spent the time
-elsewhere in the commit, such as waiting on the database lock.
+A slow `inbox_focus_resolve` without a slow `inbox_focus_record` spent its time
+in the obligation reads. A slow `inbox_select_commit` whose inner steps are not
+logged spent it in the commit's other work: the inbox and obligation reads
+before focus resolution, and the runtime-state notification after it.

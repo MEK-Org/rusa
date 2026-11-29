@@ -26,6 +26,6 @@ export function timeSyncStep<T>(
     return fn();
   } finally {
     const elapsedMs = Math.round(performance.now() - started);
-    if (elapsedMs >= SLOW_SYNC_STEP_MS) log.warn("slow_sync_step", { step, elapsedMs, ...fields });
+    if (elapsedMs >= SLOW_SYNC_STEP_MS) log.warn("slow_sync_step", { ...fields, step, elapsedMs });
   }
 }

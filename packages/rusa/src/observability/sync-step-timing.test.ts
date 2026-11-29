@@ -41,4 +41,14 @@ describe("timeSyncStep (#1364)", () => {
       elapsedMs: SLOW_SYNC_STEP_MS,
     });
   });
+
+  it("keeps the measured step and time when the caller's fields name them too", () => {
+    stepTakes(SLOW_SYNC_STEP_MS + 5);
+    const warn = vi.fn();
+    timeSyncStep({ warn }, "inbox_focus_record", { step: "other", elapsedMs: 0 }, () => undefined);
+    expect(warn).toHaveBeenCalledExactlyOnceWith("slow_sync_step", {
+      step: "inbox_focus_record",
+      elapsedMs: SLOW_SYNC_STEP_MS + 5,
+    });
+  });
 });

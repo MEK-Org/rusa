@@ -1381,8 +1381,18 @@ async function composeStart(
   }
 
   const runAccounting = createRunAccounting(() => getRepositories().actorRuns);
+  const inboxFocusRepository = getRepositories().inboxFocus;
   const inboxFocusResolver = new InboxFocusResolver(
-    getRepositories().inboxFocus,
+    {
+      listEntryObligationIds: (actorId, entryId) =>
+        inboxFocusRepository.listEntryObligationIds(actorId, entryId),
+      // The one write transaction on the select path, timed apart from the
+      // focus reads around it so a lock wait is told from a slow read (#1364).
+      recordSelection: (input) =>
+        timeSyncStep(log, "inbox_focus_record", { actorId: input.actorId }, () =>
+          inboxFocusRepository.recordSelection(input)
+        ),
+    },
     getRepositories().obligations,
     getRepositories().meshChat
   );
@@ -1849,7 +1859,7 @@ async function composeStart(
     return {
       resolveSenderPrincipal: (entry) => resolveInboxSenderPrincipal(entry, principals),
       listOpenQuestions: (ownerId, creatorId, limit) =>
-        timeSyncStep(log, "inbox_open_questions", { actorId: ownerId }, () =>
+        timeSyncStep(log, "inbox_open_questions", { actorId: creatorId }, () =>
           obligations.listOwnedPage(ownerId, { creatorId, openOnly: true, limit })
         ),
       listArtifacts: (obligationId) => obligations.listArtifacts(obligationId),
@@ -3193,9 +3203,7 @@ async function composeStart(
       return {
         entries,
         focus,
-        discipline: timeSyncStep(log, "inbox_run_discipline", { actorId: id }, () =>
-          mesh.runDisciplineNotice(id)
-        ),
+        discipline: mesh.runDisciplineNotice(id),
       };
     };
 
