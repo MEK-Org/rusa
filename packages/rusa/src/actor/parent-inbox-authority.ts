@@ -11,10 +11,13 @@ export interface ParentInboxAuthorityReader {
   actor(id: string): { readonly parentId?: string | null } | undefined;
   readEntry(actorId: string, entryId: string): InboxEntry | null;
   /**
-   * How many completed runs focused each entry; an entry counted twice has
-   * exhausted bounded recovery.
+   * How many completed runs focused each of the given entries; an entry
+   * counted twice has exhausted bounded recovery.
    */
-  completedFocusEntryCounts(actorId: string): ReadonlyMap<string, number>;
+  completedFocusEntryCounts(
+    actorId: string,
+    entryIds: readonly string[]
+  ): ReadonlyMap<string, number>;
 }
 
 export interface ParentInboxAuthorityQuery {
@@ -70,7 +73,7 @@ export function assertParentExhaustedInboxAuthority(
     throw new Error("Provide between 1 and 100 unique inbox entry ids");
   }
 
-  const counts = reader.completedFocusEntryCounts(childId);
+  const counts = reader.completedFocusEntryCounts(childId, uniqueIds);
   const entries: InboxEntry[] = [];
   for (const id of uniqueIds) {
     const entry = reader.readEntry(childId, id);

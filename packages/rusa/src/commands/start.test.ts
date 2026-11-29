@@ -3639,7 +3639,14 @@ describe("runStart webhook event routing (Phase 4)", () => {
         focus: row.focus_entry_ids_json ? (JSON.parse(row.focus_entry_ids_json) as string[]) : null,
       }));
     const budget = (actorId: string): Record<string, number> =>
-      Object.fromEntries(getRepositories().actorRuns.completedFocusEntryCounts(actorId));
+      Object.fromEntries(
+        getRepositories().actorRuns.completedFocusEntryCounts(
+          actorId,
+          getRepositories()
+            .inbox.list(actorId, { status: "all", limit: 100 })
+            .entries.map((entry) => entry.id)
+        )
+      );
     const unhandled = (actorId: string): string[] =>
       getRepositories()
         .inbox.list(actorId, { status: "unhandled" })

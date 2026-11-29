@@ -30,6 +30,13 @@ describe("ActorRunRepository", () => {
     runs = new ActorRunRepository(db);
   });
 
+  const deliver = (id: string, deliveredAt: string, actorId = "actor-a") => {
+    db.prepare(
+      `INSERT INTO actor_inbox_entries (id, actor_id, source, delivered_at, payload_json)
+       VALUES (?, ?, 'mesh:peer', ?, '{"type":"mesh.message"}')`
+    ).run(id, actorId, deliveredAt);
+  };
+
   it("owns a run from start through yield and completion", () => {
     const id = runs.start({
       id: "run-1",
@@ -147,11 +154,78 @@ describe("ActorRunRepository", () => {
       runs.complete(id, { success, exitCode: success ? 0 : 1, output: id });
     };
 
+    deliver("entry-1", "2026-08-30T00:00:00.000Z");
     completeWithFocus("included-success", true);
     completeWithFocus("failed", false);
     completeWithFocus("excluded-success", true);
 
-    expect(runs.completedFocusEntryCounts("actor-a", "excluded-success").get("entry-1")).toBe(1);
+    expect(
+      runs.completedFocusEntryCounts("actor-a", ["entry-1"], "excluded-success").get("entry-1")
+    ).toBe(1);
+  });
+
+  describe("completedFocusEntryCounts reads only runs that could have selected the entries (#1364)", () => {
+    const completeAt = (id: string, endedAt: string, entryIds: string[], actorId = "actor-a") => {
+      runs.start({ id, actorId, startedAt: endedAt, modelConfig: launch("codex", "gpt-5.5") });
+      db.prepare(`UPDATE actor_runs SET focus_entry_ids_json = ? WHERE id = ?`).run(
+        JSON.stringify(entryIds),
+        id
+      );
+      runs.complete(id, { endedAt, success: true, exitCode: 0, output: "x".repeat(1000) });
+    };
+
+    it("never reads a run that ended before the earliest requested entry was delivered", () => {
+      // An actor's whole history used to be read on every selection, walking
+      // each run's stored output to reach its focus. Poison the old history:
+      // a malformed focus makes json_each throw if the read touches it.
+      completeAt("old-run", "2026-08-01T00:00:00.000Z", ["old-entry"]);
+      db.pragma("ignore_check_constraints = ON");
+      db.prepare(`UPDATE actor_runs SET focus_entry_ids_json = '{not json' WHERE id = ?`).run(
+        "old-run"
+      );
+      db.pragma("ignore_check_constraints = OFF");
+      deliver("entry-1", "2026-08-30T00:00:00.000Z");
+      completeAt("recent-1", "2026-08-30T00:05:00.000Z", ["entry-1"]);
+      completeAt("recent-2", "2026-08-30T00:10:00.000Z", ["entry-1", "other"]);
+
+      expect(Object.fromEntries(runs.completedFocusEntryCounts("actor-a", ["entry-1"]))).toEqual({
+        "entry-1": 2,
+      });
+    });
+
+    it("counts the same runs as a whole-history scan, per requested entry", () => {
+      deliver("early", "2026-08-30T00:00:00.000Z");
+      deliver("late", "2026-08-30T06:00:00.000Z");
+      // Within the clock-skew allowance: recorded as ending before `late` was
+      // delivered, and still counted.
+      completeAt("skewed", "2026-08-30T05:30:00.000Z", ["late"]);
+      completeAt("both", "2026-08-30T07:00:00.000Z", ["early", "late", "unrequested"]);
+      completeAt("early-only", "2026-08-30T01:00:00.000Z", ["early"]);
+      completeAt("other-actor", "2026-08-30T08:00:00.000Z", ["early"], "actor-b");
+      runs.start({ id: "failed", actorId: "actor-a", modelConfig: launch("codex", "gpt-5.5") });
+      db.prepare(`UPDATE actor_runs SET focus_entry_ids_json = ? WHERE id = ?`).run(
+        JSON.stringify(["early"]),
+        "failed"
+      );
+      runs.complete("failed", {
+        endedAt: "2026-08-30T09:00:00.000Z",
+        success: false,
+        exitCode: 1,
+        output: "failed",
+      });
+
+      expect(
+        Object.fromEntries(runs.completedFocusEntryCounts("actor-a", ["early", "late", "missing"]))
+      ).toEqual({ early: 2, late: 2 });
+      expect(Object.fromEntries(runs.completedFocusEntryCounts("actor-a", ["late"]))).toEqual({
+        late: 2,
+      });
+      expect(
+        Object.fromEntries(runs.completedFocusEntryCounts("actor-a", ["early", "late"], "both"))
+      ).toEqual({ early: 1, late: 1 });
+      expect(runs.completedFocusEntryCounts("actor-a", []).size).toBe(0);
+      expect(runs.completedFocusEntryCounts("actor-a", ["missing"]).size).toBe(0);
+    });
   });
 
   it("retains the launch model and effort on an interrupted (abandoned) run", () => {

@@ -154,8 +154,8 @@ function parentAuthorityReader(repos: MeshWriteRepos): ParentInboxAuthorityReade
   return {
     actor: (id: string) => repos.actors.get(id),
     readEntry: (actorId: string, entryId: string) => repos.inbox.read(actorId, entryId),
-    completedFocusEntryCounts: (actorId: string) =>
-      repos.actorRuns.completedFocusEntryCounts(actorId),
+    completedFocusEntryCounts: (actorId: string, entryIds: readonly string[]) =>
+      repos.actorRuns.completedFocusEntryCounts(actorId, entryIds),
   };
 }
 

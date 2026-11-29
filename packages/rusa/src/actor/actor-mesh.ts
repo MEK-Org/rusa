@@ -705,12 +705,13 @@ interface ActorMeshBaseOptions {
    */
   onRunReturned?: (actorId: string, ctx: { notifyingParent: boolean }) => string | null | undefined;
   /**
-   * Durable successful-return counts keyed by selected inbox entry.  The
-   * optional exclusion makes retry eligibility independent of lifecycle
+   * Durable successful-return counts for the given selected inbox entries.
+   * The optional exclusion makes retry eligibility independent of lifecycle
    * listener ordering while the current run is being recorded.
    */
   completedFocusEntryCounts?: (
     actorId: string,
+    entryIds: readonly string[],
     excludeRunId?: string
   ) => ReadonlyMap<string, number>;
   /**
@@ -1131,6 +1132,7 @@ export class ActorMesh {
   private readonly lifecycles = new Map<string, ActorLifecycle>();
   private readonly completedFocusEntryCounts?: (
     actorId: string,
+    entryIds: readonly string[],
     excludeRunId?: string
   ) => ReadonlyMap<string, number>;
   private readonly writer?: Pick<MeshObligationWriter, "write">;
@@ -2423,7 +2425,7 @@ export class ActorMesh {
         // Count only prior successful returns.  Excluding this run means the
         // calculation is unchanged if a later lifecycle listener has already
         // persisted its terminal row.
-        const priorCounts = this.completedFocusEntryCounts(actorId, outcome.runId);
+        const priorCounts = this.completedFocusEntryCounts(actorId, unhandledIds, outcome.runId);
         const hasRetryableUnhandled = unhandledIds.some((id) => (priorCounts.get(id) ?? 0) + 1 < 2);
 
         // An older exhausted entry must not consume a later entry's one
@@ -2697,7 +2699,7 @@ export class ActorMesh {
 
   private exhaustedInboxEntryIds(actorId: string, entryIds: readonly string[]): Set<string> {
     if (!this.completedFocusEntryCounts || entryIds.length === 0) return new Set();
-    const counts = this.completedFocusEntryCounts(actorId);
+    const counts = this.completedFocusEntryCounts(actorId, entryIds);
     return new Set(entryIds.filter((id) => (counts.get(id) ?? 0) >= 2));
   }
 

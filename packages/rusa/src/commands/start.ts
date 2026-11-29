@@ -3261,9 +3261,9 @@ async function composeStart(
     // (retry budget and ready-head recovery), and the reconcile check (#1364).
     // A parent's clearance of exhausted child work reads through the mesh
     // writer instead and is not timed here.
-    completedFocusEntryCounts: (actorId, excludeRunId) =>
+    completedFocusEntryCounts: (actorId, entryIds, excludeRunId) =>
       timeSyncStep(log, "focus_entry_counts", { actorId }, () =>
-        getRepositories().actorRuns.completedFocusEntryCounts(actorId, excludeRunId)
+        getRepositories().actorRuns.completedFocusEntryCounts(actorId, entryIds, excludeRunId)
       ),
     // Parent clearance of exhausted child work commits through the shared
     // writer, with its authority check inside the write (#1289). Resolved
