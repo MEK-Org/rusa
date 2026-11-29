@@ -268,6 +268,7 @@ import {
   unscrubbableSecretSources,
 } from "../observability/log-secrets.js";
 import { createLogger, type Logger } from "../observability/logger.js";
+import { timeSyncStep } from "../observability/sync-step-timing.js";
 import { antigravityScratchDir } from "../providers/antigravity.js";
 import {
   codexAuthBrokerConfigured,
@@ -1830,17 +1831,27 @@ async function composeStart(
   }
   // Read when an inbox server is built, so every actor's selection sees the
   // same chat backends the read tools do.
-  const inboxChatContextSources = (): InboxChatContextSources => ({
-    ...(chatClient ? { chatClient } : {}),
-    ...(slackClient ? { slackClient } : {}),
-    meshChat: getRepositories().meshChat,
-  });
+  const inboxChatContextSources = (): InboxChatContextSources => {
+    const { meshChat } = getRepositories();
+    return {
+      ...(chatClient ? { chatClient } : {}),
+      ...(slackClient ? { slackClient } : {}),
+      meshChat: {
+        listForActor: (actorId, opts) =>
+          timeSyncStep(log, "inbox_chat_context_mesh", { actorId }, () =>
+            meshChat.listForActor(actorId, opts)
+          ),
+      },
+    };
+  };
   const inboxOpenQuestionSources = (): InboxOpenQuestionSources => {
     const { obligations, principals } = getRepositories();
     return {
       resolveSenderPrincipal: (entry) => resolveInboxSenderPrincipal(entry, principals),
       listOpenQuestions: (ownerId, creatorId, limit) =>
-        obligations.listOwnedPage(ownerId, { creatorId, openOnly: true, limit }),
+        timeSyncStep(log, "inbox_open_questions", { actorId: ownerId }, () =>
+          obligations.listOwnedPage(ownerId, { creatorId, openOnly: true, limit })
+        ),
       listArtifacts: (obligationId) => obligations.listArtifacts(obligationId),
     };
   };
@@ -3156,18 +3167,25 @@ async function composeStart(
       const runId = runAccounting.activeRunId(id);
       if (!runId) throw new Error(`actor has no active durable run: ${id}`);
       let focus: ResolvedInboxFocus | undefined;
-      const entries = mesh.selectInboxEntries(
-        id,
-        entryIds,
-        (selectedEntries) => {
-          focus = inboxFocusResolver.select({
-            runId,
-            actorId: id,
-            entries: selectedEntries,
-            explicitObligationId: obligationId,
-          });
-        },
-        obligationId
+      // Each synchronous step is timed on its own, and the commit as a whole,
+      // so a slow select names its step in the leader log (#1364). Time in the
+      // commit that no inner step accounts for was spent elsewhere in it.
+      const entries = timeSyncStep(log, "inbox_select_commit", { actorId: id }, () =>
+        mesh.selectInboxEntries(
+          id,
+          entryIds,
+          (selectedEntries) => {
+            focus = timeSyncStep(log, "inbox_focus_resolve", { actorId: id }, () =>
+              inboxFocusResolver.select({
+                runId,
+                actorId: id,
+                entries: selectedEntries,
+                explicitObligationId: obligationId,
+              })
+            );
+          },
+          obligationId
+        )
       );
       if (!focus) throw new Error(`run focus was not resolved for actor: ${id}`);
       // Read after the selection commits, so the notice states exactly the
@@ -3175,7 +3193,9 @@ async function composeStart(
       return {
         entries,
         focus,
-        discipline: mesh.runDisciplineNotice(id),
+        discipline: timeSyncStep(log, "inbox_run_discipline", { actorId: id }, () =>
+          mesh.runDisciplineNotice(id)
+        ),
       };
     };
 
@@ -3229,8 +3249,14 @@ async function composeStart(
     recordChat: (opts) => getRepositories().meshChat.record(opts),
     scheduledMessages: osScheduler,
     withTransaction: (fn) => getDb().transaction(fn)(),
+    // The mesh's retry-budget reads all come through here: selection, run end
+    // (retry budget and ready-head recovery), and the reconcile check (#1364).
+    // A parent's clearance of exhausted child work reads through the mesh
+    // writer instead and is not timed here.
     completedFocusEntryCounts: (actorId, excludeRunId) =>
-      getRepositories().actorRuns.completedFocusEntryCounts(actorId, excludeRunId),
+      timeSyncStep(log, "focus_entry_counts", { actorId }, () =>
+        getRepositories().actorRuns.completedFocusEntryCounts(actorId, excludeRunId)
+      ),
     // Parent clearance of exhausted child work commits through the shared
     // writer, with its authority check inside the write (#1289). Resolved
     // lazily like the repositories above.
