@@ -1067,16 +1067,18 @@ export class ActorMesh {
   private readonly actorsInRun = new Set<string>();
   /**
    * The unhandled ready-head attention each actor's run started with (#1359).
-   * A successful return that selected nothing is judged against this set
-   * only, so attention that arrived mid-run, which wakes the actor on its own,
-   * is never counted here.
+   * A successful return is judged against this set only, entry by entry, so
+   * attention that arrived mid-run, which wakes the actor on its own, is never
+   * counted here.
    */
   private readonly runStartReadyHeadEntries = new Map<string, readonly string[]>();
   /**
-   * Successful returns that selected nothing while a ready head's attention
-   * waited, per actor and entry (#1359): the first earns one follow-up run, the
-   * second tells the parent, and later ones add nothing. Process-local, since
-   * boot reconciliation re-nudges unhandled work after a restart anyway.
+   * Consecutive successful returns that left a ready head's attention
+   * unselected, per actor and entry (#1359): the first earns one follow-up run,
+   * the second tells the parent, and later ones add nothing. A return that
+   * selects the entry, or leaves nothing stranded, starts its count over.
+   * Process-local, since boot reconciliation re-nudges unhandled work after a
+   * restart anyway.
    */
   private readonly unselectedReadyHeadReturns = new Map<string, Map<string, number>>();
   /**

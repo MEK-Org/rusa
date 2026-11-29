@@ -17381,7 +17381,7 @@ describe("ready-head attention while the owner is only queued (#1071)", () => {
     h.db.close();
   });
 
-  describe("a successful return that selected nothing (#1359)", () => {
+  describe("a successful return that left ready head attention unselected (#1359)", () => {
     /** A responsive cron obligation, completed once, re-readied for an idle owner. */
     async function reReadiedResponsiveCron(h: ReturnType<typeof harness>) {
       const recurring = h.repo.create({
@@ -17506,6 +17506,46 @@ describe("ready-head attention while the owner is only queued (#1071)", () => {
       await vi.advanceTimersByTimeAsync(60_000);
       expect(h.starts).toHaveLength(2);
       expect(parentNotices(h)).toHaveLength(1);
+      h.db.close();
+    });
+
+    it("starts the count over once a run selects the head's attention", async () => {
+      // The rule counts consecutive returns that left an entry unselected, so
+      // a run that selected the entry in between is not reported to the parent
+      // as if it had ignored the head twice.
+      const counts = new Map<string, number>();
+      const h = harness("none", { completedFocusEntryCounts: () => counts });
+      const { headId, messageId, attentionId } = await messageWithOrdinaryHead(h);
+
+      // 1. A message-woken run leaves the head's attention unselected: follow-up.
+      h.mesh.selectInboxEntries(h.owner, [messageId]);
+      h.inbox.markHandled(h.owner, [messageId], undefined, "answered");
+      h.owned.releaseAll();
+      await h.settle();
+      expect(h.starts).toHaveLength(2);
+
+      // 2. The follow-up selects the attention and returns mid-work, with the
+      // head still ready and its attention unhandled.
+      h.mesh.selectInboxEntries(h.owner, [attentionId]);
+      h.owned.releaseAll();
+      await h.settle();
+      counts.set(attentionId, 1);
+      // Returning with selected work unhandled earns the selected-work retry.
+      expect(h.starts).toHaveLength(3);
+      expect(h.repo.get(headId)?.status).toBe("ready");
+      expect(parentNotices(h)).toEqual([]);
+
+      // 3. That run leaves the attention unselected. The parent is not told:
+      // the run before it selected the attention, so this is the first
+      // unselected return in a row. It earns one follow-up again, for the
+      // reason the first strand did: the head is ready and nothing else brings
+      // the actor back. A further unselected return would tell the parent.
+      h.owned.releaseAll();
+      await h.settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(parentNotices(h)).toEqual([]);
+      expect(h.starts).toHaveLength(4);
+      expect(h.starts.at(-1)?.unhandled).toContain(headId);
       h.db.close();
     });
 
