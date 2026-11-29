@@ -157,8 +157,8 @@ schedule that wake to check the head's Checks and review.
 unhandled. A successful provider return gets at most one durable recovery for
 selected, still-unhandled work; after that it remains unhandled and cannot be
 selected again until resolved through the recovery path. Listed-but-unselected work does not consume or gain a
-recovery attempt, except that ready head attention you started with and returned
-without selecting gets one follow-up run, and a second such return is reported to your parent.`;
+recovery attempt. A successful return that selected nothing while your ready head's
+attention is unhandled gets one follow-up run, and a second such return is reported to your parent.`;
 
 /** The inbox contract, with the active queue policy sentence where the host runs it. */
 export function inboxDiscipline(activeQueuePolicy = false): string {
