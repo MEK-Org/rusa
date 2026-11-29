@@ -6,6 +6,7 @@ import type { ActorLiveness } from "../actor/workspace-sweep.js";
 import type { ChatAttachmentDataRef } from "../chat/types.js";
 import type { RawProviderModelConfig } from "../providers/model-config.js";
 import type { CodingProvider, McpServerSpec, RunResult } from "../providers/types.js";
+import type { InboxPayload } from "../repositories/inbox-repository.js";
 
 /** Existing follower gateway request-body bound, including the JSON envelope. */
 export const FOLLOWER_HTTP_BODY_LIMIT_BYTES = 8 * 1024 * 1024;
@@ -93,6 +94,43 @@ export const COMMAND_ACK_CAPABILITY: CommandAckCapability = { version: 1 };
 export interface FollowerWorkspaceSweepCommand {
   type: "workspaceSweep";
   actors: ActorLiveness[];
+}
+
+/**
+ * Draft #1020: installed actors use this instance's ordinary coordinator.
+ * Version 2 adds durable inter-instance inbox acknowledgement. Version 3
+ * hands the actor record itself to the follower: `install` carries pointers for
+ * the record's parent and handle targets, and the leader keeps a pointer. An
+ * older peer stays on the legacy path rather than receiving commands it cannot
+ * settle.
+ */
+export const INSTANCE_EXECUTION_CAPABILITY = { version: 3 } as const;
+
+/** An actor the installed record links to, and the instance that hosts it. */
+export interface InstanceActorPointer {
+  id: string;
+  instance: string;
+  /** Display copy only, cached like a message body; never authority. */
+  title?: string;
+}
+export interface QuotaObservation {
+  provider: string;
+  model?: string;
+  observedAt: string;
+  intervalMs: number;
+}
+export interface InstanceEntityRef {
+  instance: string;
+  kind: "message" | "run";
+  id: string;
+}
+/** Serializable inbox notification; entity content is fetched explicitly. */
+export interface InstanceInboxEvent {
+  id: string;
+  actorId: string;
+  source: string;
+  deliveredAt: string;
+  payload: InboxPayload;
 }
 
 /** One fragment of an event transfer, posted to `/events/transfer`. */
@@ -291,6 +329,13 @@ export type FollowerFileOperationResult =
   | FollowerChatAttachmentUploadResult;
 
 export type LeaderCommand =
+  | { type: "install"; record: ActorRecord; pointers: InstanceActorPointer[] }
+  | { type: "inbox"; entries: InstanceInboxEvent[] }
+  /** Sender-side delivery settlement; actor handling remains independent. */
+  | { type: "inboxDeliveryAcknowledged"; entryId: string }
+  | { type: "quota"; observations: QuotaObservation[] }
+  | { type: "executionRead" }
+  | { type: "entityRead"; requestId: string; requesterId: string; ref: InstanceEntityRef }
   | { type: "init"; bootstrap: Bootstrap }
   /** Replace the follower Actor's next-run pool without resetting its runtime. */
   | {
@@ -339,6 +384,11 @@ export type MaterialReadReply =
   | { status: "error"; error: string };
 
 export type ActorEvent =
+  | { type: "inboxEvent"; fromId: string; entry: InstanceInboxEvent }
+  /** Receiver emitted only after its local inbox row committed. */
+  | { type: "inboxAcknowledged"; entryId: string }
+  | { type: "entityReadResult"; requestId: string; value?: unknown; error?: string }
+  | { type: "executionSnapshot"; observedAt: string; state: ActorRuntimeState }
   | { type: "ready"; pid: number }
   /** The follower's observed outcome of a leader preemption request. */
   | {

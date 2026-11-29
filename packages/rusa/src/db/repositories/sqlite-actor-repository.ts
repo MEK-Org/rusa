@@ -3,6 +3,8 @@ import { z } from "zod";
 import type { ActorRecord, ExecutionConfig } from "../../actor/actor-record.js";
 import { lookupModelClassPool, type ModelClassStore } from "../../providers/model-config.js";
 import type {
+  ActorPointer,
+  ActorPointerStore,
   ActorRecordPatch,
   ActorRepository,
   ContextSelectionChange,
@@ -25,6 +27,7 @@ type ActorRow = {
   created_at: string;
   execution_config: string | null;
   display_handle: string | null;
+  instance: string | null;
 };
 
 /**
@@ -663,7 +666,7 @@ function parseVoiceConfig(actorId: string, json: string | null): Pick<ActorRecor
  * -identified actor behind. `upsert` is the single write path for both spawn
  * and legacy import, so neither needs to remember to do it.
  */
-export class SqliteActorRepository implements ActorRepository {
+export class SqliteActorRepository implements ActorRepository, ActorPointerStore {
   private readonly db: Database.Database;
   private parentStmt?: Database.Statement;
 
@@ -683,7 +686,9 @@ export class SqliteActorRepository implements ActorRepository {
 
   private getParentStmt(): Database.Statement {
     if (!this.parentStmt) {
-      this.parentStmt = this.db.prepare("SELECT parent_id FROM actors WHERE id = ?");
+      this.parentStmt = this.db.prepare(
+        "SELECT parent_id FROM actors WHERE id = ? AND instance IS NULL"
+      );
     }
     return this.parentStmt;
   }
@@ -753,13 +758,14 @@ export class SqliteActorRepository implements ActorRepository {
       this.db
         .prepare(`INSERT INTO actors (
         id, charter, parent_id, model_config, context_config, voice_config, title, retired_at, created_at,
-        execution_config, display_handle
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        execution_config, display_handle, instance
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(id) DO UPDATE SET charter=excluded.charter, parent_id=excluded.parent_id,
         model_config=excluded.model_config, context_config=excluded.context_config,
         voice_config=excluded.voice_config,
         title=excluded.title, retired_at=excluded.retired_at, created_at=excluded.created_at,
-        execution_config=excluded.execution_config, display_handle=excluded.display_handle`)
+        execution_config=excluded.execution_config, display_handle=excluded.display_handle,
+        instance=NULL`)
         .run(
           record.id,
           record.charter,
@@ -799,7 +805,7 @@ export class SqliteActorRepository implements ActorRepository {
   }
 
   get(id: string): ActorRecord | undefined {
-    const row = this.db.prepare("SELECT * FROM actors WHERE id = ?").get(id) as
+    const row = this.db.prepare("SELECT * FROM actors WHERE id = ? AND instance IS NULL").get(id) as
       | ActorRow
       | undefined;
     return row ? this.fromRow(row) : undefined;
@@ -807,14 +813,18 @@ export class SqliteActorRepository implements ActorRepository {
 
   list(): ActorRecord[] {
     return (
-      this.db.prepare("SELECT * FROM actors ORDER BY created_at, id").all() as ActorRow[]
+      this.db
+        .prepare("SELECT * FROM actors WHERE instance IS NULL ORDER BY created_at, id")
+        .all() as ActorRow[]
     ).map((row) => this.fromRow(row));
   }
 
   children(parentId: string): ActorRecord[] {
     return (
       this.db
-        .prepare("SELECT * FROM actors WHERE parent_id = ? ORDER BY created_at, id")
+        .prepare(
+          "SELECT * FROM actors WHERE parent_id = ? AND instance IS NULL ORDER BY created_at, id"
+        )
         .all(parentId) as ActorRow[]
     ).map((row) => this.fromRow(row));
   }
@@ -822,6 +832,63 @@ export class SqliteActorRepository implements ActorRepository {
   patch(id: string, changes: ActorRecordPatch): void {
     const record = this.get(id);
     if (record) this.upsert({ ...record, ...changes, id });
+  }
+
+  pointTo(pointer: ActorPointer): void {
+    this.db.transaction(() => {
+      const row = this.db.prepare("SELECT instance FROM actors WHERE id = ?").get(pointer.id) as
+        | { instance: string | null }
+        | undefined;
+      if (row && row.instance === null) {
+        throw new Error(
+          `SqliteActorRepository: actor '${pointer.id}' is hosted here; hand it over instead`
+        );
+      }
+      this.writePointer(pointer, row !== undefined);
+    })();
+  }
+
+  pointer(id: string): ActorPointer | undefined {
+    const row = this.db
+      .prepare("SELECT instance FROM actors WHERE id = ? AND instance IS NOT NULL")
+      .get(id) as { instance: string } | undefined;
+    return row ? { id, instance: row.instance } : undefined;
+  }
+
+  pointers(): ActorPointer[] {
+    return (
+      this.db
+        .prepare("SELECT id, instance FROM actors WHERE instance IS NOT NULL ORDER BY id")
+        .all() as ActorPointer[]
+    ).map((row) => ({ id: row.id, instance: row.instance }));
+  }
+
+  handOver(pointer: ActorPointer): void {
+    this.db.transaction(() => {
+      const exists = this.db.prepare("SELECT 1 FROM actors WHERE id = ?").get(pointer.id);
+      this.writePointer(pointer, exists !== undefined);
+      // The record's own links now live with its host. Links *to* it from
+      // other local actors keep naming this row.
+      this.db.prepare("DELETE FROM actor_handles WHERE actor_id = ?").run(pointer.id);
+    })();
+  }
+
+  /** A pointer row carries the id, the instance and the NOT NULL placeholders only. */
+  private writePointer(pointer: ActorPointer, exists: boolean): void {
+    if (exists) {
+      this.db
+        .prepare(`UPDATE actors SET instance = ?, charter = '', parent_id = NULL,
+          model_config = NULL, context_config = NULL, voice_config = NULL, title = NULL,
+          retired_at = NULL, execution_config = NULL, display_handle = NULL
+          WHERE id = ?`)
+        .run(pointer.instance, pointer.id);
+      return;
+    }
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare("INSERT INTO actors (id, charter, created_at, instance) VALUES (?, '', ?, ?)")
+      .run(pointer.id, createdAt, pointer.instance);
+    this.principals.ensureActorPrincipal(pointer.id, createdAt);
   }
 
   private fromRow(row: ActorRow): ActorRecord {

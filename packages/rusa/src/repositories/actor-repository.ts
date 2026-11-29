@@ -54,3 +54,32 @@ export interface ActorRepository {
    */
   parentOf(id: string): string | null | undefined;
 }
+
+/** An actor hosted on another instance, as this instance records it (#1020 draft). */
+export interface ActorPointer {
+  readonly id: string;
+  /** The instance holding the actor's full record. */
+  readonly instance: string;
+}
+
+/**
+ * Pointer rows for actors hosted on other instances. A pointer exists so local
+ * parent and handle links name a real row; it is never returned by
+ * {@link ActorRepository.get}, `list` or `children`, which read full records.
+ */
+export interface ActorPointerStore {
+  /**
+   * Record that `id` lives on `instance`. Refuses to replace a full local
+   * record: handing a hosted actor to another instance is {@link handOver}.
+   */
+  pointTo(pointer: ActorPointer): void;
+  /** The instance holding `id`, or undefined when it is local or unknown. */
+  pointer(id: string): ActorPointer | undefined;
+  /** Every actor this instance knows to be hosted elsewhere. */
+  pointers(): ActorPointer[];
+  /**
+   * Replace this instance's full record of `id` with a pointer to `instance`.
+   * Links from other local actors keep naming the same row.
+   */
+  handOver(pointer: ActorPointer): void;
+}
