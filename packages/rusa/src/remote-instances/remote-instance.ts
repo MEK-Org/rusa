@@ -279,10 +279,15 @@ export class FollowerDedupeTracker {
 
 /**
  * Follower-side command acknowledgement and deduplication tracker (#1371).
- * Tracks the leader's current command stream identifier and highest processed
- * sequence number, resetting when the stream changes (new generation or leader
- * restart) and advancing `ackSeq` only after each command is handed to the
- * follower runtime in sequence order.
+ * Tracks the leader's current command stream identifier and highest sequence
+ * number handed to the follower's dispatcher, resetting when the stream
+ * changes (new generation or leader restart). `ackSeq` is a transport
+ * acknowledgement ("this command reached the follower's dispatcher exactly
+ * once"), not a command-outcome signal: `lastProcessedSeq` advances
+ * immediately before `apply(command)` so a synchronously throwing dispatch is
+ * not retried while any subsequent commands in the batch remain unacknowledged
+ * and redeliver on the next `/poll`. Command outcomes continue to travel on
+ * the events channel.
  */
 export class FollowerCommandAckTracker {
   private streamId: string | undefined;

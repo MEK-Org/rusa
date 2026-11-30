@@ -2004,4 +2004,79 @@ describe("lost follower command redelivery (#1371)", () => {
     });
     expect(appliedSeqs).toEqual([1, 2]);
   });
+
+  it("acks a throwing command once, redelivers the next command once, and drains the leader queue (#1371)", async () => {
+    const h = await setup();
+    const regRes = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-gen-throw",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(regRes.status).toBe(200);
+    const reg = (await regRes.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    const streamId = reg.commandAck?.streamId;
+    expect(typeof streamId).toBe("string");
+
+    const commandAck = new FollowerCommandAckTracker();
+    commandAck.onRegister(reg.commandAck);
+
+    const host = h.hub.createHost("mac", "actor-1");
+    host.send({ type: "wake" }, () => {});
+    host.send({ type: "wake" }, () => {});
+
+    // First poll delivers [seq 1, seq 2].
+    const poll1 = await h.post("/poll", {
+      id: "mac",
+      session: reg.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll1.status).toBe(200);
+    const batch1 = (await poll1.json()) as FollowerCommand[];
+    expect(batch1.map((c) => c.seq)).toEqual([1, 2]);
+
+    // seq 1 throws synchronously inside apply(); seq 2 is not reached in this batch.
+    const appliedSeqs: number[] = [];
+    expect(() =>
+      commandAck.processBatch(batch1, (cmd) => {
+        if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+        if (cmd.seq === 1) throw new Error("deterministic dispatch rejection");
+      })
+    ).toThrow("deterministic dispatch rejection");
+    expect(appliedSeqs).toEqual([1]);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: streamId, ackSeq: 1 });
+
+    // Following poll acks seq 1 and redelivers only seq 2.
+    const poll2 = await h.post("/poll", {
+      id: "mac",
+      session: reg.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll2.status).toBe(200);
+    const batch2 = (await poll2.json()) as FollowerCommand[];
+    expect(batch2.map((c) => c.seq)).toEqual([2]);
+
+    commandAck.processBatch(batch2, (cmd) => {
+      if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+    });
+    expect(appliedSeqs).toEqual([1, 2]);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: streamId, ackSeq: 2 });
+
+    // Third poll with ackSeq 2 drains the leader's retained queue; enqueueing a
+    // third command proves seq 1 and seq 2 are gone and only seq 3 is delivered.
+    host.send({ type: "wake" }, () => {});
+    const poll3 = await h.post("/poll", {
+      id: "mac",
+      session: reg.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll3.status).toBe(200);
+    const batch3 = (await poll3.json()) as FollowerCommand[];
+    expect(batch3.map((c) => c.seq)).toEqual([3]);
+  });
 });

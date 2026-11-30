@@ -75,7 +75,10 @@ export const CHAT_ATTACHMENT_UPLOAD_CAPABILITY: ChatAttachmentUploadCapability =
  * scoped to the current in-memory `RemoteInstance`. When negotiated, the leader
  * numbers commands with a monotonic `seq` and retains them across `/poll`
  * flushes until the follower echoes `commandStreamId` and `ackSeq` on a later
- * `/poll`. Additive and does not change the protocol version.
+ * `/poll`. `ackSeq` is a transport acknowledgement meaning every command up to
+ * `ackSeq` reached the follower's dispatcher exactly once (it does not report
+ * command success or failure; outcomes travel on the events channel). Additive
+ * and does not change the protocol version.
  */
 export interface CommandAckCapability {
   version: 1;
