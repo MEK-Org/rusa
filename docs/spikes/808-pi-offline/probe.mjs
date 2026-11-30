@@ -53,7 +53,7 @@ for (const scenario of ["baseline", "untrusted-poison", "trusted-control"]) {
     "--provider",
     "openrouter",
     "--model",
-    "anthropic/claude-sonnet-4",
+    "anthropic/claude-sonnet-4.6",
   ];
   const settings = (enabled) =>
     JSON.stringify({
@@ -143,15 +143,15 @@ for (const scenario of ["baseline", "untrusted-poison", "trusted-control"]) {
     for (const index of [0, 4]) {
       const state = responses[index].data;
       assert.equal(state.model.provider, "openrouter");
-      assert.equal(state.model.id, "anthropic/claude-sonnet-4");
+      assert.equal(state.model.id, "anthropic/claude-sonnet-4.6");
       assert.equal(state.messageCount, 0);
       assert.equal(state.pendingMessageCount, 0);
       assert.equal(state.isStreaming, false);
       assert.equal(state.sessionFile, undefined);
-      // Observed Pi 0.99.2 precedence, not desired behavior or a classified upstream bug.
+      // Observed Pi 1.4.0 precedence, not desired behavior or a classified upstream bug.
       assert.equal(state.autoCompactionEnabled, scenario === "trusted-control");
     }
-    assert.deepEqual(responses[1].data.levels, ["off", "minimal", "low", "medium", "high"]);
+    assert.deepEqual(responses[1].data.levels, ["off", "low", "medium", "high", "max"]);
     assert.equal(result.output, "SIGKILL");
     assert.equal(stderr, hasMigrationFixture ? `${migrationLine}\n` : "");
     assert.equal(buffer, "");

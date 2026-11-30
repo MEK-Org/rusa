@@ -1,4 +1,4 @@
-# Pi 0.99.2 offline compatibility receipt
+# Pi 1.4.0 offline compatibility receipt
 
 This opt-in probe sends only five state/configuration RPC commands to a real Pi
 child through Rusa's shared supervisor. It sends no prompt and supplies no
@@ -6,20 +6,18 @@ inference credential. It is separate from CI and production registration.
 
 ## Pins and setup
 
-Observed on Linux x64, 2026-10-17. Host Node 20.19.2 cannot start this Pi release
-(missing `node:module.enableCompileCache`). Use the temporary Node below; leave
-the service runtime unchanged.
+Observed on Linux x64, 2026-11-30. Use the temporary Node below so the receipt
+records a reproducible `/tmp` executable path without touching the service
+runtime.
 
-* Pi: `@earendil-works/pi-coding-agent@0.99.2`, source
-  `005af57d88ee23b33778f343a9595b32e67ff788`.
+* Pi: `@earendil-works/pi-coding-agent@1.4.0`, source
+  `4a080252f06caf63a525d7873c5d94d3c23887e0`.
 * Pi archive SHA-512 (hex):
-  `e91d4167637bec2ad57067f7782d8aa2f4f3d50e1162201ec9dbd55904f9e3a3767e2d6705cf356944656ce64282bb96a16f5563f52b2f30f29c5e184e8969a0`.
+  `678d4ba59df2607482fd4529b3a32bdfd50c14fc07f1e9612411bd0d8d4fee4bb3b04e6a48affa78c8f6107ccee5ebc945058b6ca4aa50cc3ee2708db48ca242`.
 * Node `v22.19.0`, linux-x64 archive SHA-256:
   `c0649af18e6a24f6fe5535a3e86b341dd49a8e71117c8b68bde973ef834f16f2`.
-* Published npm-shrinkwrap.json SHA-256:
-  `036c4af893d78da7df2d8b1464db904e8e2c4ad73a4d6c572f1161699fdaedf5`.
 
-From the repository root, with curl, tar, sha256sum, sha512sum, diff, pnpm and the
+From the repository root, with curl, tar, sha256sum, sha512sum, pnpm and the
 repository dependencies installed:
 
 ```sh
@@ -28,51 +26,21 @@ export probe_dir
 curl --fail --location https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-x64.tar.xz -o "$probe_dir/node.tar.xz"
 echo "c0649af18e6a24f6fe5535a3e86b341dd49a8e71117c8b68bde973ef834f16f2  $probe_dir/node.tar.xz" | sha256sum -c -
 tar -xJf "$probe_dir/node.tar.xz" -C "$probe_dir" --no-same-owner
-curl --fail --location https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.99.2.tgz -o "$probe_dir/pi.tgz"
-echo "e91d4167637bec2ad57067f7782d8aa2f4f3d50e1162201ec9dbd55904f9e3a3767e2d6705cf356944656ce64282bb96a16f5563f52b2f30f29c5e184e8969a0  $probe_dir/pi.tgz" | sha512sum -c -
+curl --fail --location https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz -o "$probe_dir/pi.tgz"
+echo "678d4ba59df2607482fd4529b3a32bdfd50c14fc07f1e9612411bd0d8d4fee4bb3b04e6a48affa78c8f6107ccee5ebc945058b6ca4aa50cc3ee2708db48ca242  $probe_dir/pi.tgz" | sha512sum -c -
 tar -xzf "$probe_dir/pi.tgz" -C "$probe_dir" --no-same-owner
-echo "036c4af893d78da7df2d8b1464db904e8e2c4ad73a4d6c572f1161699fdaedf5  $probe_dir/package/npm-shrinkwrap.json" | sha256sum -c -
-cp "$probe_dir/package/package.json" "$probe_dir/package/package.json.original"
-PATH="$probe_dir/node-v22.19.0-linux-x64/bin:$PATH" npm --prefix "$probe_dir/package" pkg delete devDependencies
-diff "$probe_dir/package/package.json.original" "$probe_dir/package/package.json" || [ "$?" -eq 1 ]
-PATH="$probe_dir/node-v22.19.0-linux-x64/bin:$PATH" npm --prefix "$probe_dir/package" ci --omit=dev --ignore-scripts --no-audit --no-fund --legacy-peer-deps
-echo "036c4af893d78da7df2d8b1464db904e8e2c4ad73a4d6c572f1161699fdaedf5  $probe_dir/package/npm-shrinkwrap.json" | sha256sum -c -
 env -i NODE_COMPILE_CACHE="$probe_dir/version-compile-cache" "$probe_dir/node-v22.19.0-linux-x64/bin/node" "$probe_dir/package/dist/bundle/cli.js" --version
 pnpm --filter rusa exec tsup src/providers/subprocess-execution.ts --format esm --no-config --out-dir "$probe_dir/supervisor"
-node docs/spikes/808-pi-offline/probe.mjs "$probe_dir/supervisor/subprocess-execution.js" "$probe_dir/node-v22.19.0-linux-x64/bin/node" "$probe_dir/package/dist/bundle/cli.js" > "$probe_dir/receipt.jsonl"
+"$probe_dir/node-v22.19.0-linux-x64/bin/node" docs/spikes/808-pi-offline/probe.mjs "$probe_dir/supervisor/subprocess-execution.js" "$probe_dir/node-v22.19.0-linux-x64/bin/node" "$probe_dir/package/dist/bundle/cli.js" > "$probe_dir/receipt.jsonl"
 cat "$probe_dir/receipt.jsonl"
 ```
 
 Stop on any failed command. Retain the receipt, then remove the temporary prefix
-when finished. Downloads and dependency installation require network access;
-the RPC launch uses an explicitly empty inherited environment plus only the six
-entries logged in the receipt. `PI_OFFLINE` is not a network sandbox.
-
-The pinned Node archive includes npm 10.9.3. Its `pkg delete devDependencies`
-command removes development dependencies from the temporary manifest without
-other value changes. The copy and diff commands print the minimal manifest
-change for inspection (diff exits 1 for expected differences). The first npm 10.9.3
-`ci --omit=dev --ignore-scripts` attempt crashed in peer resolution; adding
-`--legacy-peer-deps` exposed development dependencies missing from the published
-production shrinkwrap. With the manifest edit and commands above, installation completed
-with 121 packages. The shrinkwrap remained unchanged. The expected manifest
-diff removes only this block:
-
-```diff
--	"devDependencies": {
--		"@earendil-works/pi-client": "^0.99.2",
--		"@earendil-works/pi-protocol": "^0.99.2",
--		"@earendil-works/pi-server": "^0.99.2",
--		"@types/cross-spawn": "6.0.6",
--		"@types/hosted-git-info": "3.0.5",
--		"@types/node": "22.19.19",
--		"@types/proper-lockfile": "4.1.4",
--		"@types/semver": "7.7.1",
--		"marked": "18.0.11",
--		"shx": "0.4.0",
--		"vitest": "4.1.11"
--	},
-```
+when finished. Downloads require network access; the published 1.4.0 tarball
+has no `npm-shrinkwrap.json` and `dist/bundle/cli.js` runs directly without
+`npm ci`. The RPC launch uses an explicitly empty inherited environment plus
+only the six entries logged in the receipt. `PI_OFFLINE` is not a network
+sandbox.
 
 ## Observations and limits
 
@@ -94,7 +62,7 @@ to a directory inside each launch root and asserts that Pi creates it before
 cleanup. The documented version command writes its cache under
 `$probe_dir/version-compile-cache`, removed with the setup prefix.
 `startup-isolation-receipt.jsonl` records the current 31-record probe against the
-supervisor built from staging `ef54a3c0`. All three cache-presence and launch-cleanup
+supervisor built from staging `c85dbf9e`. All three cache-presence and launch-cleanup
 assertions pass. The [historical cache receipt](https://github.com/MEK-Org/rusa/blob/ef54a3c0ce6acf93b538ce94adf3b8757209b4e7/docs/spikes/808-pi-offline/cache-contained-receipt.jsonl)
 records the previous three-scenario probe.
 
@@ -108,7 +76,7 @@ sandbox. It does not remove caches left by historical runs.
 
 Source inspection of pinned Pi `dist/main.js` shows `runMigrations(cwd)` before
 startup settings and runtime project trust. The launched `dist/bundle/cli.js`
-contains the same ordering in `dist/bundle/chunks/chunk-3YAHQSW6.js`.
+contains the same ordering in `dist/bundle/chunks/chunk-MM3LKT73.js`.
 The unbundled `dist/migrations.js` calls
 `migrateExtensionSystem(cwd)`, which can rename project `.pi/commands` to
 `.pi/prompts` before resource discovery. This fixture follows the source finding
@@ -125,7 +93,7 @@ empty-stderr assertion; the current assertion records this observed notice.
 
 The migration scenario also seeds `HOME/.pi/agent/commands/marker.md`. With
 `PI_CODING_AGENT_DIR` pointing elsewhere, that ambient marker remains unchanged
-and no adjacent `prompts/` appears. Source inspection of pinned Pi 0.99.2
+and no adjacent `prompts/` appears. Source inspection of pinned Pi 1.4.0
 (`dist/migrations.js`, `migrateExtensionSystem`) shows that Global migration
 targets the explicit `PI_CODING_AGENT_DIR`. The probe owns that directory and
 seeds it without a `commands/` directory; this fixture does not distinguish
@@ -147,7 +115,7 @@ The trusted control demonstrates that the project poison is effective. Pi report
 success for `set_auto_compaction(false)` while effective state remains true under
 the trusted project override. The first probe run expected false after that
 command and failed; the retained receipt asserts the observed override behavior.
-This records Pi 0.99.2 behavior, not desired behavior. Whether this precedence is
+This records Pi 1.4.0 behavior, not desired behavior. Whether this precedence is
 intentional or an upstream bug is unknown. A change in this pinned observation
 should fail the probe and require review.
 Production admission must verify effective state rather than trust success alone.
