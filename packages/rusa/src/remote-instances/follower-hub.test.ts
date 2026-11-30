@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MCP_HEADERS_TIMEOUT_MS, MCP_KEEP_ALIVE_TIMEOUT_MS } from "../mcp/http-server.js";
 import type { Logger } from "../observability/logger.js";
+import { createProvider } from "./fixture-provider.js";
 import { FollowerEventQueue } from "./follower-event-queue.js";
-import { type FollowerEvent, FollowerHub } from "./follower-hub.js";
+import { type FollowerCommand, type FollowerEvent, FollowerHub } from "./follower-hub.js";
+import { FollowerInstance } from "./follower-instance.js";
 import { FollowerUpdateTriggerStore } from "./follower-update-trigger-store.js";
+import { waitUntil } from "./harness.js";
 import { FOLLOWER_HTTP_BODY_LIMIT_BYTES, INSTANCE_PROTOCOL_VERSION } from "./protocol.js";
 import {
   FILE_OP_TIMEOUT_MS,
@@ -1658,5 +1661,143 @@ describe("workspace sweep capability (#1338)", () => {
     expect(exits).toEqual([
       { followerId: "capable", actorId: "actor-1", hostAliveDuringCallback: false },
     ]);
+  });
+});
+
+describe("lost follower command redelivery (#1371)", () => {
+  it("starts an admitted run exactly once when the poll response carrying its admission is dropped (#1371)", async () => {
+    const h = await setup();
+    const identity = await h.register("mac");
+    const cwd = mkdtempSync(join(tmpdir(), "rusa-hub-1371-"));
+    let eventBatchSeq = 0;
+    let stopPolling = false;
+    let pollController: AbortController | undefined;
+    let admitRequestId: number | undefined;
+    let droppedAdmissionResponses = 0;
+    let runStarts = 0;
+    let completions = 0;
+
+    const sendCommand = (
+      host: ReturnType<FollowerHub["createHost"]>,
+      command: Parameters<ReturnType<FollowerHub["createHost"]>["send"]>[0]
+    ) => {
+      host.send(command, (error) => {
+        if (error) throw error;
+      });
+    };
+
+    const follower = new FollowerInstance(
+      cwd,
+      false,
+      (event) => {
+        const batchId = `batch-${++eventBatchSeq}`;
+        void h.post("/events", { ...identity, batchId, events: [event] }).catch(() => {});
+      },
+      createProvider
+    );
+
+    const pollLoop = (async () => {
+      while (!stopPolling) {
+        pollController = new AbortController();
+        let response: Response;
+        try {
+          response = await fetch(`${h.origin}/poll`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${h.token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(identity),
+            signal: pollController.signal,
+          });
+        } catch {
+          if (stopPolling) break;
+          continue;
+        }
+        if (!response.ok) break;
+        const commands = (await response.json()) as FollowerCommand[];
+        const carriesAdmission = commands.some(
+          (cmd) =>
+            "actorId" in cmd &&
+            cmd.message.type === "reply" &&
+            admitRequestId !== undefined &&
+            cmd.message.requestId === admitRequestId
+        );
+        if (carriesAdmission && droppedAdmissionResponses === 0) {
+          // Simulate the follower never reading this poll response (e.g. client timeout)
+          // while keeping the same session alive on subsequent polls.
+          droppedAdmissionResponses++;
+          continue;
+        }
+        for (const cmd of commands) {
+          if ("actorId" in cmd) follower.dispatch(cmd);
+        }
+      }
+    })();
+
+    try {
+      const host = h.hub.createHost("mac", "actor-1");
+      const ready = once(host, "message");
+      host.on("message", (msg) => {
+        if (msg.type === "runStart") {
+          runStarts++;
+          return;
+        }
+        if (msg.type !== "request") return;
+        if (msg.req.op === "beforeRun") {
+          sendCommand(host, { type: "reply", requestId: msg.id, value: { allowed: true } });
+        } else if (msg.req.op === "prepareMount") {
+          sendCommand(host, { type: "reply", requestId: msg.id, value: undefined });
+        } else if (msg.req.op === "admit") {
+          admitRequestId = msg.id;
+          sendCommand(host, {
+            type: "reply",
+            requestId: msg.id,
+            value: {
+              record: {
+                id: "actor-1",
+                parentId: null,
+                handle: "test-actor",
+                charter: "test",
+                status: "active",
+                model: "fake",
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+              prompt: JSON.stringify({ parentId: "parent", charter: "test", messages: [] }),
+              selected: { provider: "instance-fixture", model: "fake" },
+              responsive: true,
+            },
+          });
+        } else if (msg.req.op === "providerAttempt" || msg.req.op === "sendMessage") {
+          sendCommand(host, { type: "reply", requestId: msg.id, value: undefined });
+        } else if (msg.req.op === "complete") {
+          completions++;
+          sendCommand(host, { type: "reply", requestId: msg.id, value: undefined });
+        }
+      });
+
+      sendCommand(host, {
+        type: "init",
+        bootstrap: {
+          id: "actor-1",
+          cwd,
+          modelConfig: [{ provider: "instance-fixture", model: "fake" }],
+          providerOptions: { delayMs: 5 },
+        },
+      });
+      expect((await ready)[0]).toMatchObject({ type: "ready" });
+
+      sendCommand(host, { type: "wake", nudge: { priority: "responsive" } });
+
+      await waitUntil(() => droppedAdmissionResponses === 1, 2_000);
+      await waitUntil(() => completions === 1, 2_000);
+      expect(runStarts).toBe(1);
+    } finally {
+      stopPolling = true;
+      pollController?.abort();
+      await pollLoop;
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
