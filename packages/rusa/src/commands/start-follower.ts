@@ -32,6 +32,7 @@ import {
 } from "../remote-instances/follower-updater.js";
 import {
   type BoundedExecutionCapability,
+  CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
   type EventTransferCapability,
   type FollowerUpdateCommand,
   INSTANCE_PROTOCOL_VERSION,
@@ -491,6 +492,9 @@ export async function composeFollowerStart(
         ...(release.runningSha ? { commitSha: release.runningSha } : {}),
         boundedExecution: runMaterial.offer,
         workspaceSweep: WORKSPACE_SWEEP_CAPABILITY,
+        // The active `rusa start` follower supports the negotiated upload
+        // file operation; the leader dispatches it only after this offer.
+        chatAttachmentUpload: CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
       });
       if (reg.protocolVersion !== INSTANCE_PROTOCOL_VERSION) {
         log.warn("follower_protocol_mismatch", {
