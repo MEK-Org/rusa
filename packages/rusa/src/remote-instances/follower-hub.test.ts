@@ -13,9 +13,15 @@ import { type FollowerCommand, type FollowerEvent, FollowerHub } from "./followe
 import { FollowerInstance } from "./follower-instance.js";
 import { FollowerUpdateTriggerStore } from "./follower-update-trigger-store.js";
 import { waitUntil } from "./harness.js";
-import { FOLLOWER_HTTP_BODY_LIMIT_BYTES, INSTANCE_PROTOCOL_VERSION } from "./protocol.js";
+import {
+  COMMAND_ACK_CAPABILITY,
+  type CommandAckNegotiated,
+  FOLLOWER_HTTP_BODY_LIMIT_BYTES,
+  INSTANCE_PROTOCOL_VERSION,
+} from "./protocol.js";
 import {
   FILE_OP_TIMEOUT_MS,
+  FollowerCommandAckTracker,
   MaterialReadUnavailableError,
   RemoteInstance,
 } from "./remote-instance.js";
@@ -1667,7 +1673,25 @@ describe("workspace sweep capability (#1338)", () => {
 describe("lost follower command redelivery (#1371)", () => {
   it("starts an admitted run exactly once when the poll response carrying its admission is dropped (#1371)", async () => {
     const h = await setup();
-    const identity = await h.register("mac");
+    const regRes = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-process-one",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(regRes.status).toBe(200);
+    const registration = (await regRes.json()) as {
+      session: string;
+      leaderToken: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(registration.commandAck?.version).toBe(1);
+    expect(typeof registration.commandAck?.streamId).toBe("string");
+    const identity = { id: "mac", session: registration.session };
+    const commandAck = new FollowerCommandAckTracker();
+    commandAck.onRegister(registration.commandAck);
     const cwd = mkdtempSync(join(tmpdir(), "rusa-hub-1371-"));
     let eventBatchSeq = 0;
     let stopPolling = false;
@@ -1707,7 +1731,7 @@ describe("lost follower command redelivery (#1371)", () => {
               authorization: `Bearer ${h.token}`,
               "content-type": "application/json",
             },
-            body: JSON.stringify(identity),
+            body: JSON.stringify({ ...identity, ...commandAck.pollBody() }),
             signal: pollController.signal,
           });
         } catch {
@@ -1729,9 +1753,9 @@ describe("lost follower command redelivery (#1371)", () => {
           droppedAdmissionResponses++;
           continue;
         }
-        for (const cmd of commands) {
+        commandAck.processBatch(commands, (cmd) => {
           if ("actorId" in cmd) follower.dispatch(cmd);
-        }
+        });
       }
     })();
 
@@ -1744,15 +1768,19 @@ describe("lost follower command redelivery (#1371)", () => {
           return;
         }
         if (msg.type !== "request") return;
-        if (msg.req.op === "beforeRun") {
-          sendCommand(host, { type: "reply", requestId: msg.id, value: { allowed: true } });
-        } else if (msg.req.op === "prepareMount") {
-          sendCommand(host, { type: "reply", requestId: msg.id, value: undefined });
-        } else if (msg.req.op === "admit") {
-          admitRequestId = msg.id;
+        if (msg.request.op === "beforeRun") {
           sendCommand(host, {
             type: "reply",
-            requestId: msg.id,
+            requestId: msg.requestId,
+            value: { allowed: true },
+          });
+        } else if (msg.request.op === "prepareMount") {
+          sendCommand(host, { type: "reply", requestId: msg.requestId, value: undefined });
+        } else if (msg.request.op === "admit") {
+          admitRequestId = msg.requestId;
+          sendCommand(host, {
+            type: "reply",
+            requestId: msg.requestId,
             value: {
               record: {
                 id: "actor-1",
@@ -1769,11 +1797,11 @@ describe("lost follower command redelivery (#1371)", () => {
               responsive: true,
             },
           });
-        } else if (msg.req.op === "providerAttempt" || msg.req.op === "sendMessage") {
-          sendCommand(host, { type: "reply", requestId: msg.id, value: undefined });
-        } else if (msg.req.op === "complete") {
+        } else if (msg.request.op === "providerAttempt" || msg.request.op === "sendMessage") {
+          sendCommand(host, { type: "reply", requestId: msg.requestId, value: undefined });
+        } else if (msg.request.op === "complete") {
           completions++;
-          sendCommand(host, { type: "reply", requestId: msg.id, value: undefined });
+          sendCommand(host, { type: "reply", requestId: msg.requestId, value: undefined });
         }
       });
 
@@ -1784,6 +1812,7 @@ describe("lost follower command redelivery (#1371)", () => {
           cwd,
           modelConfig: [{ provider: "instance-fixture", model: "fake" }],
           providerOptions: { delayMs: 5 },
+          actorOptions: { debounceMs: 0 },
         },
       });
       expect((await ready)[0]).toMatchObject({ type: "ready" });
@@ -1799,5 +1828,106 @@ describe("lost follower command redelivery (#1371)", () => {
       await pollLoop;
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  it("resets command sequence on a fresh stream after leader restart so new commands execute once (#1371)", async () => {
+    const commandAck = new FollowerCommandAckTracker();
+
+    // First leader instance: advance the follower's processed sequence to 3.
+    const h1 = await setup();
+    const reg1Res = await h1.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-process-one",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg1Res.status).toBe(200);
+    const reg1 = (await reg1Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(reg1.commandAck?.version).toBe(1);
+    const firstStreamId = reg1.commandAck?.streamId;
+    expect(typeof firstStreamId).toBe("string");
+    commandAck.onRegister(reg1.commandAck);
+
+    const host1 = h1.hub.createHost("mac", "actor-1");
+    for (let i = 0; i < 3; i++) {
+      host1.send({ type: "wake" }, (error) => {
+        if (error) throw error;
+      });
+    }
+    const poll1 = await h1.post("/poll", {
+      id: "mac",
+      session: reg1.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll1.status).toBe(200);
+    const batch1 = (await poll1.json()) as FollowerCommand[];
+    expect(batch1.map((c) => c.seq)).toEqual([1, 2, 3]);
+    let applied1 = 0;
+    commandAck.processBatch(batch1, () => {
+      applied1++;
+    });
+    expect(applied1).toBe(3);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: firstStreamId, ackSeq: 3 });
+
+    // Leader restarts: fresh hub and RemoteInstance with a new streamId and seq starting at 1.
+    await h1.hub.close();
+    const h2 = await setup();
+    const reg2Res = await h2.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-process-one",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg2Res.status).toBe(200);
+    const reg2 = (await reg2Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(reg2.commandAck?.version).toBe(1);
+    expect(reg2.commandAck?.streamId).not.toBe(firstStreamId);
+    commandAck.onRegister(reg2.commandAck);
+    expect(commandAck.pollBody()).toEqual({
+      commandStreamId: reg2.commandAck?.streamId,
+      ackSeq: 0,
+    });
+
+    const host2 = h2.hub.createHost("mac", "actor-1");
+    host2.send({ type: "wake" }, (error) => {
+      if (error) throw error;
+    });
+
+    // A stale streamId ack must be ignored by the new leader.
+    const stalePoll = await h2.post("/poll", {
+      id: "mac",
+      session: reg2.session,
+      commandStreamId: firstStreamId,
+      ackSeq: 3,
+    });
+    expect(stalePoll.status).toBe(200);
+    const staleBatch = (await stalePoll.json()) as FollowerCommand[];
+    expect(staleBatch).toHaveLength(1);
+    expect(staleBatch[0]?.seq).toBe(1);
+
+    // The follower's reset tracker executes seq 1 once, and ignores a redelivery of seq 1.
+    let applied2 = 0;
+    commandAck.processBatch(staleBatch, () => {
+      applied2++;
+    });
+    expect(applied2).toBe(1);
+    expect(commandAck.pollBody()).toEqual({
+      commandStreamId: reg2.commandAck?.streamId,
+      ackSeq: 1,
+    });
+    commandAck.processBatch(staleBatch, () => {
+      applied2++;
+    });
+    expect(applied2).toBe(1);
   });
 });

@@ -6,6 +6,7 @@ import type { ActorChannel } from "./actor-channel.js";
 import type { FollowerCommand, FollowerEvent } from "./follower-hub.js";
 import type {
   ActorEvent,
+  CommandAckNegotiated,
   FollowerChatAttachmentUploadResult,
   FollowerFileDownloadResult,
   FollowerFileOperation,
@@ -276,11 +277,70 @@ export class FollowerDedupeTracker {
   }
 }
 
+/**
+ * Follower-side command acknowledgement and deduplication tracker (#1371).
+ * Tracks the leader's current command stream identifier and highest processed
+ * sequence number, resetting when the stream changes (new generation or leader
+ * restart) and advancing `ackSeq` only after each command is handed to the
+ * follower runtime in sequence order.
+ */
+export class FollowerCommandAckTracker {
+  private streamId: string | undefined;
+  private lastProcessedSeq = 0;
+
+  onRegister(capability: CommandAckNegotiated | undefined): void {
+    if (
+      capability?.version === 1 &&
+      typeof capability.streamId === "string" &&
+      capability.streamId.length > 0
+    ) {
+      if (this.streamId !== capability.streamId) {
+        this.streamId = capability.streamId;
+        this.lastProcessedSeq = 0;
+      }
+      return;
+    }
+    this.streamId = undefined;
+    this.lastProcessedSeq = 0;
+  }
+
+  pollBody(): { commandStreamId?: string; ackSeq?: number } {
+    if (!this.streamId) return {};
+    return { commandStreamId: this.streamId, ackSeq: this.lastProcessedSeq };
+  }
+
+  processBatch(
+    commands: readonly FollowerCommand[],
+    apply: (command: FollowerCommand) => void
+  ): void {
+    if (!this.streamId) {
+      for (const command of commands) apply(command);
+      return;
+    }
+    const ordered = [...commands].sort((a, b) => {
+      const seqA = typeof a.seq === "number" ? a.seq : Number.POSITIVE_INFINITY;
+      const seqB = typeof b.seq === "number" ? b.seq : Number.POSITIVE_INFINITY;
+      return seqA - seqB;
+    });
+    for (const command of ordered) {
+      if (typeof command.seq === "number" && Number.isSafeInteger(command.seq) && command.seq > 0) {
+        if (command.seq <= this.lastProcessedSeq) continue;
+        apply(command);
+        this.lastProcessedSeq = command.seq;
+      } else {
+        apply(command);
+      }
+    }
+  }
+}
+
 /** Leader-side representation of one registered follower generation. */
 export class RemoteInstance {
   session = randomBytes(32).toString("hex");
   readonly hosts = new Map<string, InstanceActorChannel>();
   readonly commands: FollowerCommand[] = [];
+  readonly commandStreamId = randomBytes(16).toString("hex");
+  private nextCommandSeq = 0;
   seen = Date.now();
   poll?: ServerResponse;
   pollTimer?: ReturnType<typeof setTimeout>;
@@ -294,6 +354,8 @@ export class RemoteInstance {
   workspaceSweep = false;
   /** Set when this generation offered negotiated Chat uploads (#795). */
   chatAttachmentUpload = false;
+  /** Set when this generation offered command acknowledgements and the hub echoed it (#1371). */
+  commandAck = false;
   private readonly materialReads = new Map<string, PendingMaterialRead>();
 
   constructor(
@@ -354,8 +416,24 @@ export class RemoteInstance {
   }
 
   enqueueCommand(command: FollowerCommand): void {
-    this.commands.push(command);
+    if (this.commandAck) {
+      this.commands.push({ ...command, seq: ++this.nextCommandSeq });
+    } else {
+      this.commands.push(command);
+    }
     this.flush();
+  }
+
+  acknowledgeCommands(streamId: unknown, ackSeq: unknown): void {
+    if (!this.commandAck || streamId !== this.commandStreamId) return;
+    if (typeof ackSeq !== "number" || !Number.isSafeInteger(ackSeq) || ackSeq <= 0) return;
+    let dropCount = 0;
+    while (dropCount < this.commands.length) {
+      const seq = this.commands[dropCount]?.seq;
+      if (seq === undefined || seq > ackSeq) break;
+      dropCount++;
+    }
+    if (dropCount > 0) this.commands.splice(0, dropCount);
   }
 
   enqueueUpdate(update: FollowerUpdateCommand): void {
@@ -423,8 +501,7 @@ export class RemoteInstance {
       this.id,
       this.pid,
       (message) => {
-        this.commands.push({ actorId, message });
-        this.flush();
+        this.enqueueCommand({ actorId, message });
       },
       () => this.isUpdateRestarting()
     );
@@ -459,8 +536,7 @@ export class RemoteInstance {
       timer.unref?.();
       this.fileOps.set(requestId, { actorId, operation, resolve, reject, timer });
     });
-    this.commands.push({ actorId, message: { type: "fileOp", requestId, operation } });
-    this.flush();
+    this.enqueueCommand({ actorId, message: { type: "fileOp", requestId, operation } });
     return result;
   }
 
@@ -521,7 +597,7 @@ export class RemoteInstance {
         this.materialReads.set(requestId, { actorId, request, resolve, reject, timer });
       }
     );
-    this.commands.push({
+    this.enqueueCommand({
       actorId,
       message: {
         type: "materialRead",
@@ -531,7 +607,6 @@ export class RemoteInstance {
         ...(request.attempt === undefined ? {} : { attempt: request.attempt }),
       },
     });
-    this.flush();
     return result;
   }
 
@@ -599,15 +674,14 @@ export class RemoteInstance {
       host.receive({ type: "exit", code: 0, signal: null });
       this.hosts.delete(actorId);
     }
-    this.commands.push({ actorId, message: { type: "stop" } });
-    this.flush();
+    this.enqueueCommand({ actorId, message: { type: "stop" } });
   }
 
   flush(): void {
     if (!this.poll || !this.commands.length) return;
     clearTimeout(this.pollTimer);
     this.poll.writeHead(200, { "content-type": "application/json" });
-    this.poll.end(JSON.stringify(this.commands.splice(0)));
+    this.poll.end(JSON.stringify(this.commandAck ? this.commands : this.commands.splice(0)));
     this.poll = undefined;
   }
 

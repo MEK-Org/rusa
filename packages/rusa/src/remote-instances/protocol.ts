@@ -69,6 +69,24 @@ export interface ChatAttachmentUploadCapability {
 }
 export const CHAT_ATTACHMENT_UPLOAD_CAPABILITY: ChatAttachmentUploadCapability = { version: 1 };
 
+/**
+ * Negotiated leader→follower command acknowledgements (#1371). A follower offers
+ * `{ version: 1 }` on `/register`; the leader echoes `{ version: 1, streamId }`
+ * scoped to the current in-memory `RemoteInstance`. When negotiated, the leader
+ * numbers commands with a monotonic `seq` and retains them across `/poll`
+ * flushes until the follower echoes `commandStreamId` and `ackSeq` on a later
+ * `/poll`. Additive and does not change the protocol version.
+ */
+export interface CommandAckCapability {
+  version: 1;
+}
+export interface CommandAckNegotiated {
+  version: 1;
+  /** Random identifier for the leader's current in-memory command stream. */
+  streamId: string;
+}
+export const COMMAND_ACK_CAPABILITY: CommandAckCapability = { version: 1 };
+
 export interface FollowerWorkspaceSweepCommand {
   type: "workspaceSweep";
   actors: ActorLiveness[];
