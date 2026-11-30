@@ -44,23 +44,18 @@ function readableToolName(name: string): string {
 }
 
 /** Strict LF framing, including split UTF-8 and literal Unicode separators.
- * Limits apply to bytes on the wire, before parsing or retaining a record.
+ * A record has no size limit, as in the other provider adapters: Pi's
+ * `agent_end` and `turn_end` records grow with the work a run has done.
  * Protocol errors intentionally omit the input, which may contain secrets.
  */
 class PiRpcDecoder {
   private readonly decoder = new StringDecoder("utf8");
   private pending = "";
-  private bytes = 0;
+  /** Bytes of an unterminated record were received; `pending` can lag a split UTF-8 sequence. */
+  private partial = false;
   private ended = false;
 
-  constructor(
-    private readonly receive: (record: RecordValue) => void,
-    private readonly maxRecordBytes = 1024 * 1024
-  ) {
-    if (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes < 1) {
-      throw new Error("Invalid Pi RPC record limit");
-    }
-  }
+  constructor(private readonly receive: (record: RecordValue) => void) {}
 
   push(chunk: Buffer): void {
     if (this.ended) throw new Error("Pi RPC decoder already ended");
@@ -68,14 +63,13 @@ class PiRpcDecoder {
     while (start < chunk.length) {
       const lf = chunk.indexOf(10, start);
       const end = lf < 0 ? chunk.length : lf;
-      this.bytes += end - start;
-      if (this.bytes > this.maxRecordBytes) throw new Error("Pi RPC record limit exceeded");
+      if (end > start) this.partial = true;
       this.pending += this.decoder.write(chunk.subarray(start, end));
       if (lf < 0) return;
       this.pending += this.decoder.end();
       const line = this.pending.endsWith("\r") ? this.pending.slice(0, -1) : this.pending;
       this.pending = "";
-      this.bytes = 0;
+      this.partial = false;
       let record: RecordValue;
       try {
         record = object(JSON.parse(line));
@@ -91,7 +85,7 @@ class PiRpcDecoder {
   end(): void {
     if (this.ended) return;
     this.ended = true;
-    if (this.bytes !== 0) throw new Error("Truncated Pi RPC record");
+    if (this.partial) throw new Error("Truncated Pi RPC record");
   }
 }
 
@@ -165,7 +159,7 @@ export class PiRpcInvocation {
     try {
       this.decoder.push(chunk);
     } catch {
-      this.fail("Invalid or oversized Pi RPC output");
+      this.fail("Invalid Pi RPC output");
     }
   }
 

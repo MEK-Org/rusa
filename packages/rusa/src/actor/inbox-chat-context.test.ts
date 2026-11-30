@@ -314,6 +314,49 @@ describe("chat context on selection", () => {
       );
       expect(windowOf(entry ?? {}).messages).toHaveLength(1);
     });
+
+    it("awaits a worker-backed mesh window", async () => {
+      const [entry] = await attachChatContext(
+        [
+          makeEntry({
+            source: "mesh:peer",
+            payload: { type: "mesh.message", messageId: "m1", fromId: "peer" },
+          }),
+        ],
+        "actor-a",
+        {
+          meshChat: {
+            // The production reader resolves in a worker. This delayed promise
+            // exercises the selection's await boundary without a live DB.
+            listForActor: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 25));
+              return [
+                {
+                  id: "m1",
+                  ts: "2026-09-23T10:01:00Z",
+                  senderId: "peer",
+                  recipientId: "actor-a",
+                  body: "from the reader",
+                  sessionId: null,
+                  responsive: null,
+                },
+              ];
+            },
+          },
+        },
+        undefined,
+        100
+      );
+      expect(windowOf(entry ?? {}).messages).toEqual([
+        {
+          messageId: "m1",
+          sender: "peer",
+          timestamp: "2026-09-23T10:01:00Z",
+          text: "from the reader",
+          selected: true,
+        },
+      ]);
+    });
   });
 
   describe("bounds", () => {
@@ -440,6 +483,19 @@ describe("chat context on selection", () => {
       10
     );
     expect(slow?.chatContextError).toBe("chat context timed out after 10ms");
+
+    const meshEntry = makeEntry({
+      source: "mesh:peer",
+      payload: { type: "mesh.message", fromId: "peer", messageId: "m1" },
+    });
+    const [slowMesh] = await attachChatContext(
+      [meshEntry],
+      "actor-a",
+      { meshChat: { listForActor: () => new Promise(() => {}) } },
+      undefined,
+      10
+    );
+    expect(slowMesh?.chatContextError).toBe("chat context timed out after 10ms");
 
     const [unconfigured] = await attachChatContext([chatEntry], "actor-a", {});
     expect(unconfigured?.chatContextError).toMatch(/not configured/);
