@@ -317,16 +317,14 @@ export class FollowerCommandAckTracker {
       for (const command of commands) apply(command);
       return;
     }
-    const ordered = [...commands].sort((a, b) => {
-      const seqA = typeof a.seq === "number" ? a.seq : Number.POSITIVE_INFINITY;
-      const seqB = typeof b.seq === "number" ? b.seq : Number.POSITIVE_INFINITY;
-      return seqA - seqB;
-    });
-    for (const command of ordered) {
+    for (const command of commands) {
       if (typeof command.seq === "number" && Number.isSafeInteger(command.seq) && command.seq > 0) {
         if (command.seq <= this.lastProcessedSeq) continue;
-        apply(command);
+        // Advance before apply() so a synchronously throwing command does not
+        // poison the head of line forever; any commands later in the batch stay
+        // unacknowledged if apply() aborts the loop and will redeliver next poll.
         this.lastProcessedSeq = command.seq;
+        apply(command);
       } else {
         apply(command);
       }

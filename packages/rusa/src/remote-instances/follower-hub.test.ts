@@ -1930,4 +1930,78 @@ describe("lost follower command redelivery (#1371)", () => {
     });
     expect(applied2).toBe(1);
   });
+
+  it("preserves streamId, unacked commands, and lastProcessedSeq across same-generation re-register (#1371)", async () => {
+    const h = await setup();
+    const reg1Res = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-gen-same",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg1Res.status).toBe(200);
+    const reg1 = (await reg1Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    const streamId = reg1.commandAck?.streamId;
+    expect(typeof streamId).toBe("string");
+
+    const commandAck = new FollowerCommandAckTracker();
+    commandAck.onRegister(reg1.commandAck);
+
+    const host = h.hub.createHost("mac", "actor-1");
+    host.send({ type: "wake" }, () => {});
+    const poll1 = await h.post("/poll", {
+      id: "mac",
+      session: reg1.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll1.status).toBe(200);
+    const batch1 = (await poll1.json()) as FollowerCommand[];
+    expect(batch1.map((c) => c.seq)).toEqual([1]);
+
+    // Process seq 1, then enqueue seq 2 and simulate a dropped poll + same-generation re-register.
+    const appliedSeqs: number[] = [];
+    commandAck.processBatch(batch1, (cmd) => {
+      if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+    });
+    expect(appliedSeqs).toEqual([1]);
+
+    host.send({ type: "wake" }, () => {});
+    const reg2Res = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-gen-same",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg2Res.status).toBe(200);
+    const reg2 = (await reg2Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(reg2.commandAck?.streamId).toBe(streamId);
+
+    // onRegister with the same streamId preserves lastProcessedSeq = 1.
+    commandAck.onRegister(reg2.commandAck);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: streamId, ackSeq: 1 });
+
+    // Polling with the new session acknowledges seq 1 and delivers only unacked seq 2.
+    const poll2 = await h.post("/poll", {
+      id: "mac",
+      session: reg2.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll2.status).toBe(200);
+    const batch2 = (await poll2.json()) as FollowerCommand[];
+    expect(batch2.map((c) => c.seq)).toEqual([2]);
+    commandAck.processBatch(batch2, (cmd) => {
+      if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+    });
+    expect(appliedSeqs).toEqual([1, 2]);
+  });
 });

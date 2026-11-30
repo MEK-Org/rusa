@@ -738,10 +738,11 @@ export class FollowerHub {
           });
           // The same process offers the same capabilities; update them before
           // registration listeners run so listeners see the current offer.
+          // `commandAck` stays fixed for the RemoteInstance's stream lifetime so
+          // `this.commands` never mixes unsequenced and sequenced entries.
           existing.boundedExecution = offersBoundedExecution(body);
           existing.workspaceSweep = offersWorkspaceSweep(body);
           existing.chatAttachmentUpload = offersChatAttachmentUpload(body);
-          existing.commandAck = offersCommandAck(body);
           for (const listener of this.onRegisterListeners) {
             try {
               listener(existing);
