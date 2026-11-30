@@ -5,9 +5,12 @@ import type { HostJobStore } from "../../actor/host-job-store.js";
 import type { ObligationActivationScheduler } from "../../actor/os-scheduler.js";
 import { inboxEntryHiddenFrom, sharedChatScope } from "../../dashboard/human-chat-scope.js";
 import type { PrincipalRef } from "../../principals/principal-ref.js";
-import type { ActorRepository } from "../../repositories/actor-repository.js";
 import type { InboxRepository } from "../../repositories/inbox-repository.js";
-import type { MeshWriteRepos } from "../mesh-write-operations.js";
+import {
+  createInProcessMeshWriter,
+  type MeshObligationWriter,
+  type MeshWriteRepos,
+} from "../mesh-write-operations.js";
 import { ActorRunRepository } from "./actor-run-repository.js";
 import { AvailabilityHoldRepository } from "./availability-hold-repository.js";
 import { DbCapabilityGrantStore } from "./capability-grant-repository.js";
@@ -18,6 +21,7 @@ import { DbExperimentEnrollmentStore } from "./experiment-enrollment-repository.
 import { DbHostJobStore } from "./host-job-repository.js";
 import { InboxFocusRepository } from "./inbox-focus-repository.js";
 import { InboxMetricRepository } from "./inbox-metric-repository.js";
+import { InstanceActorRepository } from "./instance-actor-repository.js";
 import { LegacyImportReceiptRepository } from "./legacy-import-receipt-repository.js";
 import { MaintenanceRepository } from "./maintenance-repository.js";
 import { MeshChatRepository } from "./mesh-chat-repository.js";
@@ -40,13 +44,40 @@ import {
 
 /**
  * The host-local execution capabilities a follower instance writes and reads
- * (#1019): its own run accounting, retained prompts and model scrapes. Global coordination
- * state (actors, obligations, inbox, principals, grants) belongs to the leader
- * and is absent here, not guarded: each member is a frozen object of bound
- * methods, so neither a repository instance nor its database handle is
- * reachable from follower services.
+ * (#1019): run accounting, retained prompts and model scrapes, plus the #1020
+ * draft local execution port. Actor rows on this port are installed control
+ * snapshots, while inbox consumption and run focus are owned here. Global
+ * obligation, placement and grant mutation APIs remain absent.
  */
+export type InstanceExecutionRepositories = Pick<
+  Repositories,
+  "actors" | "inbox" | "inboxFocus" | "meshChat" | "referenceCache" | "actorRuns" | "runPrompts"
+> & {
+  /**
+   * This instance's writer (#1289), narrowed to inbox operations: the local
+   * inbox marks go through it so their effects keep commit order, while
+   * obligation and grant writes stay off the execution port.
+   */
+  readonly writer: Pick<MeshObligationWriter, "write">;
+};
+
+/** Refuse every write operation outside the `inbox.` family. */
+function inboxOnlyWriter(writer: MeshObligationWriter): Pick<MeshObligationWriter, "write"> {
+  return Object.freeze({
+    write: ((op, input) => {
+      if (!String(op).startsWith("inbox.")) {
+        return Promise.reject(
+          new Error(`write ${String(op)} is not on the instance execution port`)
+        );
+      }
+      return writer.write(op, input);
+    }) as MeshObligationWriter["write"],
+  });
+}
+
 export interface FollowerRepositories {
+  /** Locally owned execution state; global obligations and grants stay off this port. */
+  readonly execution?: InstanceExecutionRepositories;
   readonly actorRuns: Pick<
     ActorRunRepository,
     "start" | "complete" | "abandon" | "abandonOpen" | "listRecentCompleted"
@@ -71,7 +102,18 @@ export function createFollowerRepositories(db: Database.Database): FollowerRepos
   const runs = new ActorRunRepository(db);
   const prompts = new RunPromptRepository(db);
   const scrapes = new ModelScrapeRepository(db);
+  const local = new Repositories(db);
   return Object.freeze({
+    execution: Object.freeze({
+      actors: local.actors,
+      inbox: local.inbox,
+      inboxFocus: local.inboxFocus,
+      meshChat: local.meshChat,
+      referenceCache: local.referenceCache,
+      actorRuns: runs,
+      runPrompts: prompts,
+      writer: inboxOnlyWriter(createInProcessMeshWriter(db, local.meshWriteRepos())),
+    }),
     actorRuns: Object.freeze({
       start: (opts) => runs.start(opts),
       complete: (id, opts) => runs.complete(id, opts),
@@ -103,7 +145,8 @@ export function createFollowerRepositories(db: Database.Database): FollowerRepos
 export class Repositories {
   readonly runPrompts: RunPromptRepository;
   readonly actorRuns: ActorRunRepository;
-  readonly actors: ActorRepository;
+  /** Hosted actors, plus pointers and cached copies of actors hosted elsewhere (#1020 draft). */
+  readonly actors: InstanceActorRepository;
   readonly availabilityHolds: AvailabilityHoldRepository;
   readonly capabilityGrants: CapabilityGrantStore;
   readonly chatRoom: ChatRoomRepository;
@@ -144,7 +187,11 @@ export class Repositories {
     // Constructed before the actor repository, which resolves a class-bound
     // actor's pool from the live class row on every read.
     this.modelClasses = new ModelClassRepository(db);
-    this.actors = new SqliteActorRepository(db, this.principals, this.modelClasses);
+    this.referenceCache = new ReferenceCacheRepository(db);
+    this.actors = new InstanceActorRepository(
+      new SqliteActorRepository(db, this.principals, this.modelClasses),
+      this.referenceCache
+    );
     this.availabilityHolds = new AvailabilityHoldRepository(db);
     this.capabilityGrants = new DbCapabilityGrantStore(db);
     this.chatRoom = new ChatRoomRepository(db);
@@ -176,7 +223,6 @@ export class Repositories {
     this.obligations = new ObligationRepository(db);
     this.obligations.setPrincipalKind((principalId) => this.principals.get(principalId)?.kind);
     this.portableContext = new DbPortableContextStore(db);
-    this.referenceCache = new ReferenceCacheRepository(db);
   }
 
   /**
