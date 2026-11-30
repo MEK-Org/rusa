@@ -504,16 +504,31 @@ describe("Pi RPC portable invocation spike", () => {
     expect(await result).toMatchObject({ success: true, output: "🧠\u2028one\u2029two" });
   });
 
-  it("bounds records across chunks before parsing", async () => {
+  it("accepts a record larger than 1 MiB, like the other harnesses", async () => {
     const f = fixture();
     const { result } = await start(f);
-    f.invocation.acceptStdout(Buffer.alloc(1024 * 1024, 32));
-    f.invocation.acceptStdout(Buffer.from("x"));
-    expect(await result).toMatchObject({
-      success: false,
-      reason: "Invalid or oversized Pi RPC output",
+    wire(f.invocation, {
+      type: "message_end",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] },
     });
+    // Pi's agent_end carries every message of the run, so it grows with the work done.
+    const agentEnd = Buffer.from(
+      `${JSON.stringify({ type: "agent_end", messages: ["x".repeat(3 * 1024 * 1024)] })}\n`
+    );
+    for (let at = 0; at < agentEnd.length; at += 64 * 1024) {
+      f.invocation.acceptStdout(agentEnd.subarray(at, at + 64 * 1024));
+    }
+    wire(f.invocation, { type: "agent_settled" });
+    expect(await result).toMatchObject({ success: true, output: "done" });
   });
+
+  it("fails a record that is not JSON without naming a size limit", async () => {
+    const f = fixture();
+    const { result } = await start(f);
+    f.invocation.acceptStdout(Buffer.from("not json\n"));
+    expect(await result).toMatchObject({ success: false, reason: "Invalid Pi RPC output" });
+  });
+
   it.each([
     null,
     42,
