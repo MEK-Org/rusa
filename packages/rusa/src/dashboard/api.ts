@@ -776,6 +776,10 @@ function inProcessReadsOf(deps: DashboardDataDeps): DbReads {
       if (!deps.inbox) throw new Error("inbox data unavailable");
       return deps.inbox;
     },
+    get meshChat() {
+      if (!deps.meshChat) throw new Error("mesh chat data unavailable");
+      return deps.meshChat;
+    },
   });
 }
 

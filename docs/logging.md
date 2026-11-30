@@ -540,10 +540,20 @@ the `start` component logs `slow_sync_step` at `warn` after it returns, with
 | `focus_entry_counts` | The retry-budget count over the actor's completed runs, from every mesh caller: selection, run end and the reconcile check. |
 | `inbox_focus_resolve` | Focus resolution inside the commit: the obligation reads and the write below. |
 | `inbox_focus_record` | The selection's write transaction, inside focus resolution, including any wait for the database lock. |
-| `inbox_chat_context_mesh` | The mesh conversation read for a selected mesh message's `chatContext`. |
+| `inbox_chat_context_mesh` | The synchronous fallback mesh conversation read for a selected mesh message's `chatContext`. The worker path is reported as `slow_async_read` below. |
 | `inbox_open_questions` | The open-questions read for a human sender. |
 
 A slow `inbox_focus_resolve` without a slow `inbox_focus_record` spent its time
 in the obligation reads. A slow `inbox_select_commit` whose inner steps are not
 logged spent it in the commit's other work: the inbox and obligation reads
 before focus resolution, and the runtime-state notification after it.
+
+## Slow asynchronous reads
+
+When a worker-backed standalone read takes 250 ms or more, the `start` component
+logs `slow_async_read` at `warn` after its promise settles. The record carries
+`step`, `actorId`, `elapsedMs`, and the available `queuedMs`, `executionMs`, and
+`transferMs` components. `elapsedMs` is their sum. This is not a
+`slow_sync_step`: it says the request waited or ran slowly away from the leader
+thread, not that the leader event loop was held. A mesh `chatContext` read uses
+`step: "inbox_chat_context_mesh"` on this path.

@@ -5,6 +5,9 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import Database from "better-sqlite3";
 import { build } from "tsup";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -14,8 +17,9 @@ import {
   DashboardPhaseClock,
   runDashboardRequestScope,
 } from "../dashboard/timing-phases.js";
+import { createInboxMcpServer } from "../mcp/inbox-mcp.js";
 import type { LogFields, Logger } from "../observability/logger.js";
-import { closeDb, getRepositories, initDb, meshDbPath } from "./index.js";
+import { closeDb, getDb, getMeshWriter, getRepositories, initDb, meshDbPath } from "./index.js";
 import type { ReadTiming } from "./read-operations.js";
 import {
   bundledReadWorker,
@@ -115,6 +119,8 @@ let ownerA: string;
 let ownerB: string;
 let workerUrl: URL;
 let protocolWorker: string;
+const serviceActor = "service-context-actor";
+const servicePeer = "service-context-peer";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -144,6 +150,59 @@ async function maxLoopGap<T>(work: () => Promise<T>): Promise<{ gap: number; val
   } finally {
     clearInterval(timer);
   }
+}
+
+async function connectInbox(pool: DbReadPool) {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = createInboxMcpServer(
+    { inbox: getRepositories().inbox, writer: getMeshWriter() },
+    serviceActor,
+    {
+      select: (entryIds, obligationId) => ({
+        entries: entryIds.map((id) => {
+          const entry = getRepositories().inbox.read(serviceActor, id);
+          if (!entry) throw new Error(`missing test entry ${id}`);
+          return entry;
+        }),
+        focus: {
+          primaryObligationId: obligationId ?? null,
+          resolution: "explicit" as const,
+          related: true,
+          diagnostics: [],
+          context: null,
+        },
+      }),
+      selected: () => ["context-entry"],
+      chatContext: {
+        meshChat: {
+          listForActor: (actorId, options) => pool.read("meshChatForActor", { actorId, options }),
+        },
+      },
+      openQuestions: {
+        resolveSenderPrincipal: (entry) =>
+          entry.payload.type === "mesh.message" && entry.payload.fromId === servicePeer
+            ? servicePeer
+            : undefined,
+        listOpenQuestions: () => ({
+          obligations: [
+            { id: "context-question", title: "Confirm the synthetic boundary" } as never,
+          ],
+          total: 1,
+          hasMore: false,
+        }),
+        listArtifacts: () => [],
+      },
+    }
+  );
+  await server.connect(serverTransport);
+  const client = new Client({ name: "read-pool-service-test", version: "0.0.0" });
+  await client.connect(clientTransport);
+  return { client, server };
+}
+
+function dataOf(result: CallToolResult): unknown {
+  const first = result.content[0];
+  return JSON.parse(first?.type === "text" ? first.text : "{}");
 }
 
 beforeAll(async () => {
@@ -209,6 +268,152 @@ describe("DbReadPool", () => {
       expect(gap).toBeGreaterThanOrEqual(750);
     } finally {
       db.close();
+    }
+  });
+
+  it("returns mesh conversation context after a busy reader without holding the loop (#1364)", async () => {
+    const pool = await openPool({ size: 1 });
+    const repos = getRepositories();
+    repos.meshChat.record({
+      id: "worker-context-inbound",
+      ts: "2026-11-30T14:00:00.000Z",
+      senderId: "context-peer",
+      recipientId: "context-actor",
+      body: "inbound",
+    });
+    repos.meshChat.record({
+      id: "worker-context-outbound",
+      ts: "2026-11-30T14:01:00.000Z",
+      senderId: "context-actor",
+      recipientId: "context-peer",
+      body: "outbound",
+    });
+    try {
+      const { gap, value } = await maxLoopGap(async () => {
+        const blocked = testReads(pool).read("hold", { ms: 300 });
+        await sleep(20);
+        const context = pool.read("meshChatForActor", {
+          actorId: "context-actor",
+          options: { peerId: "context-peer", limit: 10 },
+        });
+        return { context: await context, held: await blocked };
+      });
+
+      expect(value.held).toBe(300);
+      expect(value.context.map((row) => row.id)).toEqual([
+        "worker-context-outbound",
+        "worker-context-inbound",
+      ]);
+      expect(gap).toBeLessThan(200);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it("keeps a large synthetic inbox selection responsive while its mesh context queues (#1364)", async () => {
+    const pool = await openPool({ size: 1 });
+    const repos = getRepositories();
+    const db = getDb();
+    // This exercises the real selection result against durable synthetic history,
+    // but the separate worker hold is contention coverage, not a claim that the
+    // observed production database delay has been reproduced.
+    const syntheticHistoryRows = 30_000;
+    const insert = db.prepare(
+      `INSERT INTO mesh_chat
+         (id, ts, sender_id, recipient_id, body, session_id, responsive, responsive_reason)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL)`
+    );
+    db.transaction(() => {
+      for (let i = 0; i < syntheticHistoryRows; i++) {
+        insert.run(
+          `synthetic-context-${i}`,
+          `2026-11-01T00:${String(i % 60).padStart(2, "0")}.${String(i % 1000).padStart(3, "0")}Z`,
+          `synthetic-sender-${i % 97}`,
+          `synthetic-recipient-${i % 113}`,
+          "synthetic durable mesh history"
+        );
+      }
+    })();
+    repos.meshChat.record({
+      id: "context-window-inbound",
+      ts: "2026-11-30T14:00:00.000Z",
+      senderId: servicePeer,
+      recipientId: serviceActor,
+      body: "inbound context",
+    });
+    repos.meshChat.record({
+      id: "context-window-outbound",
+      ts: "2026-11-30T14:01:00.000Z",
+      senderId: serviceActor,
+      recipientId: servicePeer,
+      body: "outbound context",
+    });
+    repos.inbox.append([
+      {
+        id: "context-entry",
+        actorId: serviceActor,
+        source: `mesh:${servicePeer}`,
+        payload: {
+          type: "mesh.message",
+          messageId: "context-window-inbound",
+          fromId: servicePeer,
+        },
+      },
+      {
+        id: "context-ordinary-entry",
+        actorId: serviceActor,
+        source: "system:test",
+        payload: { type: "generic.event" },
+      },
+    ]);
+    const { client } = await connectInbox(pool);
+    try {
+      const { gap, value } = await maxLoopGap(async () => {
+        const blocked = testReads(pool).read("hold", { ms: 300 });
+        await sleep(20);
+        const selected = (await client.callTool({
+          name: "select",
+          arguments: {
+            entry_ids: ["context-entry", "context-ordinary-entry"],
+            obligation_id: "context-root",
+          },
+        })) as CallToolResult;
+        return { selected, held: await blocked };
+      });
+
+      expect(value.held).toBe(300);
+      expect(value.selected.isError).not.toBe(true);
+      expect(gap).toBeLessThan(200);
+      expect(dataOf(value.selected)).toMatchObject({
+        entries: [
+          {
+            id: "context-entry",
+            chatContext: {
+              source: "mesh",
+              scope: "conversation",
+              messages: [
+                { messageId: "context-window-inbound", selected: true },
+                { messageId: "context-window-outbound" },
+              ],
+            },
+            openQuestions: {
+              principalId: servicePeer,
+              questions: [{ id: "context-question", title: "Confirm the synthetic boundary" }],
+            },
+          },
+          { id: "context-ordinary-entry" },
+        ],
+        focus: { primaryObligationId: "context-root", resolution: "explicit", related: true },
+      });
+    } finally {
+      await client.close();
+      await pool.close();
+      db.prepare(
+        "DELETE FROM mesh_chat WHERE id LIKE 'synthetic-context-%' OR id IN ('context-window-inbound', 'context-window-outbound')"
+      ).run();
+      db.prepare(
+        "DELETE FROM actor_inbox_entries WHERE id IN ('context-entry', 'context-ordinary-entry')"
+      ).run();
     }
   });
 

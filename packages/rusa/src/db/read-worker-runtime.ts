@@ -1,6 +1,7 @@
 import type { MessagePort } from "node:worker_threads";
 import Database from "better-sqlite3";
 import type { ReadRepositories } from "./read-operations.js";
+import { MeshChatRepository } from "./repositories/mesh-chat-repository.js";
 import { ObligationRepository } from "./repositories/obligation-repository.js";
 import { SqliteInboxRepository } from "./repositories/sqlite-inbox-repository.js";
 import type { WorkerMessage, WorkerRequest } from "./worker-pool.js";
@@ -34,6 +35,7 @@ export function serveReads(
   const repos: ReadRepositories = {
     obligations: new ObligationRepository(db),
     inbox: new SqliteInboxRepository(db),
+    meshChat: new MeshChatRepository(db),
   };
   port.on("message", (request: WorkerRequest) => {
     const operation = Object.hasOwn(operations, request.op) ? operations[request.op] : undefined;

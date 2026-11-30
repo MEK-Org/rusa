@@ -46,7 +46,10 @@ export interface InboxChatContextSources {
   chatClient?: Pick<ChatClient, "listMessages">;
   slackClient?: Pick<SlackClient, "listRecentMessages">;
   meshChat?: {
-    listForActor: (actorId: string, opts?: { peerId?: string; limit?: number }) => MeshChat[];
+    listForActor: (
+      actorId: string,
+      opts?: { peerId?: string; limit?: number }
+    ) => MeshChat[] | Promise<MeshChat[]>;
   };
 }
 
@@ -185,9 +188,14 @@ function chatContextTarget(entry: InboxEntry, actorId: string): ChatContextTarge
     return {
       key: `mesh:${peerId}`,
       selectedMessageId: nonEmpty(payload.messageId),
+      // The former main-thread repository call made the timeout ineffective:
+      // SQLite could scan while the timer could not run. A worker-backed read
+      // yields to it, so mesh now shares the established bounded context
+      // contract: selection is committed, and an overdue context is reported
+      // on that entry rather than holding the caller indefinitely.
       load: async ({ meshChat }, limit) => {
         if (!meshChat) throw new Error("mesh chat storage is unavailable");
-        const rows = meshChat.listForActor(actorId, { peerId, limit });
+        const rows = await meshChat.listForActor(actorId, { peerId, limit });
         return {
           source: "mesh",
           scope: "conversation",

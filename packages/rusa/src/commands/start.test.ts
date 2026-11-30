@@ -838,6 +838,206 @@ describe("runStart webhook event routing (Phase 4)", () => {
     }
   });
 
+  it("opens the read pool for mesh context without a dashboard (#1364)", async () => {
+    const startDashboardServerSpy = vi.spyOn(webhookServer, "startDashboardServer");
+    const callOrder: string[] = [];
+    const realMcpStart = McpHttpServer.prototype.start;
+    const mcpStartSpy = vi
+      .spyOn(McpHttpServer.prototype, "start")
+      .mockImplementation(async function (this: McpHttpServer) {
+        callOrder.push("mcp");
+        return realMcpStart.call(this);
+      });
+    const workerSpy = vi
+      .spyOn(readPool, "bundledReadWorker")
+      .mockReturnValue("/dist/db-read-worker.js");
+    const pool = {
+      read: vi.fn(
+        async (
+          op: string,
+          input: { actorId: string; options?: { peerId?: string; limit?: number } },
+          onTiming?: (timing: {
+            queuedMs?: number;
+            executionMs?: number;
+            transferMs?: number;
+          }) => void
+        ) => {
+          if (op !== "meshChatForActor") throw new Error(`unexpected read operation ${op}`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          onTiming?.({ queuedMs: 275, executionMs: 50, transferMs: 5 });
+          return [
+            {
+              id: "context-message",
+              ts: "2026-11-30T14:00:00.000Z",
+              senderId: input.options?.peerId ?? "context-peer",
+              recipientId: input.actorId,
+              body: "synthetic context",
+              sessionId: null,
+              responsive: null,
+            },
+          ];
+        }
+      ),
+      close: vi.fn(async () => {}),
+      restore: vi.fn(),
+    };
+    const openSpy = vi.spyOn(readPool.DbReadPool, "open").mockImplementation(async () => {
+      callOrder.push("pool");
+      return pool as unknown as readPool.DbReadPool;
+    });
+    try {
+      let root: Actor | undefined;
+      await new Promise<void>((resolve) => {
+        void runStart({
+          noDashboardServer: true,
+          e2e: {
+            onReady: (ready) => {
+              shutdownFn = ready.shutdown;
+              root = ready.root as Actor;
+              resolve();
+            },
+          },
+        });
+      });
+      if (!root) throw new Error("configured root missing");
+
+      expect(openSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dbPath: meshDbPath(homeDir),
+          worker: "/dist/db-read-worker.js",
+        })
+      );
+      expect(callOrder.indexOf("pool")).toBeGreaterThanOrEqual(0);
+      expect(callOrder.indexOf("mcp")).toBeGreaterThan(callOrder.indexOf("pool"));
+      expect(startDashboardServerSpy).not.toHaveBeenCalled();
+
+      const repos = getRepositories();
+      const userId = repos.principals.createUser({
+        email: "context-user@example.test",
+        createdAt: "2026-11-30T14:00:00.000Z",
+      }).id;
+      repos.obligations.create({
+        id: "context-question",
+        ownerId: userId,
+        creatorId: rootId,
+        title: "Confirm the synthetic boundary",
+      });
+      repos.obligations.create({
+        id: "context-focus",
+        ownerId: rootId,
+        creatorId: rootId,
+        title: "Service context focus",
+      });
+      repos.meshChat.record({
+        id: "context-message",
+        ts: "2026-11-30T14:00:00.000Z",
+        senderId: userId,
+        recipientId: rootId,
+        body: "synthetic context",
+      });
+      repos.inbox.append([
+        {
+          id: "context-entry",
+          actorId: rootId,
+          source: `mesh:${userId}`,
+          payload: { type: "mesh.message", messageId: "context-message", fromId: userId },
+        },
+        {
+          id: "context-ordinary-entry",
+          actorId: rootId,
+          source: "system:test",
+          payload: { type: "generic.event" },
+        },
+      ]);
+      const runId = await startLifecycleRun(root, {
+        provider: "antigravity",
+        model: "Gemini 3.7 Flash",
+        effort: "high",
+      });
+      const inboxUrl = (
+        root as unknown as { opts: { mcpServers: Array<{ name: string; url: string }> } }
+      ).opts.mcpServers.find((server) => server.name === "inbox")?.url;
+      if (!inboxUrl) throw new Error("inbox MCP server missing");
+      const client = new Client({ name: "mesh-context-service-test", version: "0.0.0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(inboxUrl)));
+      let ticks = 0;
+      const tick = setInterval(() => ticks++, 1);
+      try {
+        logCapture.lines.length = 0;
+        const result = (await client.callTool({
+          name: "select",
+          arguments: {
+            entry_ids: ["context-entry", "context-ordinary-entry"],
+            obligation_id: "context-focus",
+          },
+        })) as CallToolResult;
+        expect(result.isError).not.toBe(true);
+        expect(ticks).toBeGreaterThan(0);
+        const [first] = result.content as Array<{ type: string; text?: string }>;
+        const selected = JSON.parse(first?.text ?? "{}") as {
+          entries: Array<{ chatContextError?: string }>;
+        };
+        expect(pool.read).toHaveBeenCalledWith(
+          "meshChatForActor",
+          { actorId: rootId, options: { peerId: userId, limit: 10 } },
+          expect.any(Function)
+        );
+        expect(await pool.read.mock.results.at(-1)?.value).toMatchObject([
+          { id: "context-message" },
+        ]);
+        const slowWorkerReads = logCapture.lines
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .filter((record) => record.msg === "slow_async_read");
+        expect(slowWorkerReads).toEqual([
+          expect.objectContaining({
+            actorId: rootId,
+            step: "inbox_chat_context_mesh",
+            elapsedMs: 330,
+            queuedMs: 275,
+            executionMs: 50,
+            transferMs: 5,
+          }),
+        ]);
+        expect(selected.entries[0]?.chatContextError).toBeUndefined();
+        expect(selected).toMatchObject({
+          entries: [
+            {
+              id: "context-entry",
+              chatContext: {
+                source: "mesh",
+                scope: "conversation",
+                messages: [{ messageId: "context-message", selected: true }],
+              },
+              openQuestions: {
+                principalId: userId,
+                questions: [{ id: "context-question", title: "Confirm the synthetic boundary" }],
+              },
+            },
+            { id: "context-ordinary-entry" },
+          ],
+          focus: {
+            primaryObligationId: "context-focus",
+            resolution: "explicit",
+            related: true,
+          },
+        });
+      } finally {
+        clearInterval(tick);
+        await client.close();
+        repos.obligations.setTerminalStatus("context-focus", "done", null, null, rootId);
+        await endLifecycleRun(root, runId, { success: true, output: "", exitCode: 0 });
+      }
+      await shutdownFn?.();
+      shutdownFn = undefined;
+      expect(pool.close).toHaveBeenCalledOnce();
+    } finally {
+      startDashboardServerSpy.mockRestore();
+      mcpStartSpy.mockRestore();
+      workerSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+  });
+
   it("reads dashboard quota and history through the coordinator client with launch pacing disabled (#356)", async () => {
     // §12 item 4: the dashboard is a consumer of GET /v1/quota and GET /v1/history
     // whenever a coordinator socket is configured. `quota.throttle.enabled` governs
