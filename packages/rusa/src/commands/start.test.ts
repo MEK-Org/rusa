@@ -838,6 +838,45 @@ describe("runStart webhook event routing (Phase 4)", () => {
     }
   });
 
+  it("opens the read pool for mesh context without a dashboard (#1364)", async () => {
+    const startDashboardServerSpy = vi.spyOn(webhookServer, "startDashboardServer");
+    const workerSpy = vi
+      .spyOn(readPool, "bundledReadWorker")
+      .mockReturnValue("/dist/db-read-worker.js");
+    const pool = { read: vi.fn(), close: vi.fn(async () => {}), restore: vi.fn() };
+    const openSpy = vi
+      .spyOn(readPool.DbReadPool, "open")
+      .mockResolvedValue(pool as unknown as readPool.DbReadPool);
+    try {
+      await new Promise<void>((resolve) => {
+        void runStart({
+          noDashboardServer: true,
+          e2e: {
+            onReady: (ready) => {
+              shutdownFn = ready.shutdown;
+              resolve();
+            },
+          },
+        });
+      });
+
+      expect(openSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dbPath: meshDbPath(homeDir),
+          worker: "/dist/db-read-worker.js",
+        })
+      );
+      expect(startDashboardServerSpy).not.toHaveBeenCalled();
+      await shutdownFn?.();
+      shutdownFn = undefined;
+      expect(pool.close).toHaveBeenCalledOnce();
+    } finally {
+      startDashboardServerSpy.mockRestore();
+      workerSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+  });
+
   it("reads dashboard quota and history through the coordinator client with launch pacing disabled (#356)", async () => {
     // §12 item 4: the dashboard is a consumer of GET /v1/quota and GET /v1/history
     // whenever a coordinator socket is configured. `quota.throttle.enabled` governs

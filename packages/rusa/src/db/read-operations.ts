@@ -1,5 +1,6 @@
 import type { Obligation } from "../obligations/obligation.js";
 import type { InboxListOptions, InboxRepository } from "../repositories/inbox-repository.js";
+import type { MeshChatRepository } from "./repositories/mesh-chat-repository.js";
 import type { ObligationRepository } from "./repositories/obligation-repository.js";
 import type { WorkerRequestTiming } from "./worker-pool.js";
 
@@ -24,6 +25,7 @@ export interface ReadRepositories {
     | "listArtifacts"
   >;
   readonly inbox: Pick<InboxRepository, "list">;
+  readonly meshChat: Pick<MeshChatRepository, "listForActor">;
 }
 
 type ObligationPageInput = Parameters<ObligationRepository["listPage"]>[0] & {
@@ -147,6 +149,17 @@ export const READ_OPERATIONS = {
     input: { readonly actorId: string; readonly options: InboxListOptions }
   ) {
     return repos.inbox.list(input.actorId, input.options);
+  },
+
+  /** Pairwise mesh context is a read-only snapshot, safe to serve off-loop. */
+  meshChatForActor(
+    repos: ReadRepositories,
+    input: {
+      readonly actorId: string;
+      readonly options?: { readonly peerId?: string; readonly limit?: number };
+    }
+  ) {
+    return repos.meshChat.listForActor(input.actorId, input.options);
   },
 } as const;
 

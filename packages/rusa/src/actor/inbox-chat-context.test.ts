@@ -314,6 +314,56 @@ describe("chat context on selection", () => {
       );
       expect(windowOf(entry ?? {}).messages).toHaveLength(1);
     });
+
+    it("keeps the loop available while a worker-backed mesh window resolves", async () => {
+      let ticks = 0;
+      const tick = setInterval(() => ticks++, 1);
+      try {
+        const [entry] = await attachChatContext(
+          [
+            makeEntry({
+              source: "mesh:peer",
+              payload: { type: "mesh.message", messageId: "m1", fromId: "peer" },
+            }),
+          ],
+          "actor-a",
+          {
+            meshChat: {
+              // The production reader resolves in a worker. This delayed promise
+              // makes the selection's await boundary observable without a live DB.
+              listForActor: async () => {
+                await new Promise((resolve) => setTimeout(resolve, 25));
+                return [
+                  {
+                    id: "m1",
+                    ts: "2026-09-23T10:01:00Z",
+                    senderId: "peer",
+                    recipientId: "actor-a",
+                    body: "from the reader",
+                    sessionId: null,
+                    responsive: null,
+                  },
+                ];
+              },
+            },
+          },
+          undefined,
+          10
+        );
+        expect(ticks).toBeGreaterThan(0);
+        expect(windowOf(entry ?? {}).messages).toEqual([
+          {
+            messageId: "m1",
+            sender: "peer",
+            timestamp: "2026-09-23T10:01:00Z",
+            text: "from the reader",
+            selected: true,
+          },
+        ]);
+      } finally {
+        clearInterval(tick);
+      }
+    });
   });
 
   describe("bounds", () => {

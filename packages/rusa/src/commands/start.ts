@@ -1847,10 +1847,12 @@ async function composeStart(
       ...(chatClient ? { chatClient } : {}),
       ...(slackClient ? { slackClient } : {}),
       meshChat: {
-        listForActor: (actorId, opts) =>
-          timeSyncStep(log, "inbox_chat_context_mesh", { actorId }, () =>
+        listForActor: (actorId, opts) => {
+          if (dbReads) return dbReads.read("meshChatForActor", { actorId, options: opts });
+          return timeSyncStep(log, "inbox_chat_context_mesh", { actorId }, () =>
             meshChat.listForActor(actorId, opts)
-          ),
+          );
+        },
       },
     };
   };
@@ -2572,7 +2574,8 @@ async function composeStart(
   );
   let requestedRestartTransitionId: string | undefined;
   let updateToolDepsFor: ((selfId: string) => UpdateToolDeps) | undefined;
-  // Set once the dashboard's read pool is open (#1289).
+  // Set once the service read pool is open (#1289, #1364).
+  let dbReads: DbReadPool | undefined;
   let restoreDbReads: () => void = () => {};
 
   const maintenanceDrainer = new MeshDrainer(gracefulShutdown, () => mesh.activeRunThreadIds(), "");
@@ -4582,18 +4585,18 @@ async function composeStart(
     // cold cache as an authoritative empty snapshot (#527).
     await initialQuotaHistoryWarmup;
   }
-  // Read workers open their connections only now, after migrations and before
-  // the dashboard serves a request; acquired before the dashboard server, so
-  // shutdown stops serving first and then drains the reads already accepted.
-  // A source run has no built worker and keeps the dashboard's reads in-process;
-  // a built run whose worker is missing fails here instead.
-  const readWorker = bindDashboard ? bundledReadWorker() : null;
-  if (bindDashboard && !readWorker) {
+  // Read workers open only after migrations. They serve both dashboard reads and
+  // mesh conversation context, so an expensive SQLite context query cannot
+  // monopolize the leader loop even when the dashboard is disabled.
+  // A source run has no built worker and keeps reads in-process; a built run
+  // whose worker is missing fails here instead.
+  const readWorker = bundledReadWorker();
+  if (!readWorker) {
     log.warn("db_read_pool_unavailable", {
       reason: "running from source; reads stay in-process",
     });
   }
-  const dbReads = readWorker
+  dbReads = readWorker
     ? await DbReadPool.open({
         dbPath: meshDbPath(mcHome),
         worker: readWorker,

@@ -46,7 +46,10 @@ export interface InboxChatContextSources {
   chatClient?: Pick<ChatClient, "listMessages">;
   slackClient?: Pick<SlackClient, "listRecentMessages">;
   meshChat?: {
-    listForActor: (actorId: string, opts?: { peerId?: string; limit?: number }) => MeshChat[];
+    listForActor: (
+      actorId: string,
+      opts?: { peerId?: string; limit?: number }
+    ) => MeshChat[] | Promise<MeshChat[]>;
   };
 }
 
@@ -70,6 +73,8 @@ interface ChatContextTarget {
     sources: InboxChatContextSources,
     limit: number
   ) => Promise<Omit<ChatContextWindow, "omittedForBytes">>;
+  /** A mesh read can wait in a worker without monopolizing the leader loop. */
+  allowLongWait?: boolean;
 }
 
 function nonEmpty(value: unknown): string | undefined {
@@ -185,9 +190,14 @@ function chatContextTarget(entry: InboxEntry, actorId: string): ChatContextTarge
     return {
       key: `mesh:${peerId}`,
       selectedMessageId: nonEmpty(payload.messageId),
+      // The main-thread repository call used to make the timeout ineffective:
+      // the timer could not run while SQLite scanned. Worker-backed reads no
+      // longer monopolize the loop, but retain the former complete-window
+      // semantics rather than converting an old conversation into an error.
+      allowLongWait: true,
       load: async ({ meshChat }, limit) => {
         if (!meshChat) throw new Error("mesh chat storage is unavailable");
-        const rows = meshChat.listForActor(actorId, { peerId, limit });
+        const rows = await meshChat.listForActor(actorId, { peerId, limit });
         return {
           source: "mesh",
           scope: "conversation",
@@ -280,7 +290,9 @@ export async function attachChatContext(
     }
     firstEntryByKey.set(target.key, entry.id);
     try {
-      const window = await withTimeout(target.load(sources, bounds.limit), timeoutMs);
+      const window = await (target.allowLongWait
+        ? target.load(sources, bounds.limit)
+        : withTimeout(target.load(sources, bounds.limit), timeoutMs));
       const bounded = boundChatContext(window.messages, bounds);
       const messages = bounded.messages.map((message) =>
         message.messageId === target.selectedMessageId

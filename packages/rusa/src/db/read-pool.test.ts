@@ -212,6 +212,45 @@ describe("DbReadPool", () => {
     }
   });
 
+  it("returns mesh conversation context after a busy reader without holding the loop (#1364)", async () => {
+    const pool = await openPool({ size: 1 });
+    const repos = getRepositories();
+    repos.meshChat.record({
+      id: "worker-context-inbound",
+      ts: "2026-11-30T14:00:00.000Z",
+      senderId: "context-peer",
+      recipientId: "context-actor",
+      body: "inbound",
+    });
+    repos.meshChat.record({
+      id: "worker-context-outbound",
+      ts: "2026-11-30T14:01:00.000Z",
+      senderId: "context-actor",
+      recipientId: "context-peer",
+      body: "outbound",
+    });
+    try {
+      const { gap, value } = await maxLoopGap(async () => {
+        const blocked = testReads(pool).read("hold", { ms: 300 });
+        await sleep(20);
+        const context = pool.read("meshChatForActor", {
+          actorId: "context-actor",
+          options: { peerId: "context-peer", limit: 10 },
+        });
+        return { context: await context, held: await blocked };
+      });
+
+      expect(value.held).toBe(300);
+      expect(value.context.map((row) => row.id)).toEqual([
+        "worker-context-outbound",
+        "worker-context-inbound",
+      ]);
+      expect(gap).toBeLessThan(200);
+    } finally {
+      await pool.close();
+    }
+  });
+
   it("serves an unrelated request and a short read on the other worker while a long read runs", async () => {
     const pool = await openPool({ size: 2 });
     const deps = {
