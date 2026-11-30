@@ -189,6 +189,7 @@ import { importLegacyCapabilityGrantState } from "../db/legacy-capability-grant-
 import { importLegacyEventSubscriptionState } from "../db/legacy-event-subscription-import.js";
 import { importLegacyHostJobState } from "../db/legacy-host-job-import.js";
 import { importLegacyPortableContextState } from "../db/legacy-portable-context-import.js";
+import type { ReadTiming } from "../db/read-operations.js";
 import { bundledReadWorker, DbReadPool } from "../db/read-pool.js";
 import type {
   AvailabilityHold,
@@ -268,7 +269,7 @@ import {
   unscrubbableSecretSources,
 } from "../observability/log-secrets.js";
 import { createLogger, type Logger } from "../observability/logger.js";
-import { timeSyncStep } from "../observability/sync-step-timing.js";
+import { SLOW_SYNC_STEP_MS, timeSyncStep } from "../observability/sync-step-timing.js";
 import { antigravityScratchDir } from "../providers/antigravity.js";
 import {
   codexAuthBrokerConfigured,
@@ -1145,6 +1146,32 @@ export async function runStart(opts?: RunStartOptions): Promise<void> {
 }
 
 /**
+ * Report a long worker read without treating it as an event-loop stall. The
+ * callback runs only after the asynchronous request has answered, when the
+ * leader can make progress again; its component timings preserve the evidence
+ * needed to distinguish queueing from SQLite execution in deployed logs.
+ */
+function logSlowAsyncRead(
+  log: Pick<Logger, "warn">,
+  step: string,
+  actorId: string,
+  timing: ReadTiming
+): void {
+  const elapsedMs = Math.round(
+    (timing.queuedMs ?? 0) + (timing.executionMs ?? 0) + (timing.transferMs ?? 0)
+  );
+  if (elapsedMs < SLOW_SYNC_STEP_MS) return;
+  log.warn("slow_async_read", {
+    actorId,
+    step,
+    elapsedMs,
+    ...(timing.queuedMs === undefined ? {} : { queuedMs: timing.queuedMs }),
+    ...(timing.executionMs === undefined ? {} : { executionMs: timing.executionMs }),
+    ...(timing.transferMs === undefined ? {} : { transferMs: timing.transferMs }),
+  });
+}
+
+/**
  * The update's build seam, telling the dashboard's read pool once a failed
  * update has put the previous dist back. A read worker started during the swap
  * window loaded the new build and was refused, so without this reads would stay
@@ -1301,6 +1328,29 @@ async function composeStart(
   log.info("instance_identity_ready", { instanceId: identity.instanceId, role: identity.role });
   getRepositories(role);
   if (!config.auth) getRepositories().principals.ensureImplicitUser(new Date().toISOString());
+
+  // Open readers only after the main connection has migrated the database, but
+  // before any MCP endpoint or actor can serve an inbox selection. Acquiring
+  // this before those resources also means shutdown stops accepting MCP work
+  // and drains actors before it closes the reader queue.
+  const readWorker = bundledReadWorker();
+  if (!readWorker) {
+    log.warn("db_read_pool_unavailable", {
+      reason: "running from source; reads stay in-process",
+    });
+  }
+  const dbReads: DbReadPool | undefined = readWorker
+    ? await DbReadPool.open({
+        dbPath: meshDbPath(mcHome),
+        worker: readWorker,
+        logger: log.child({ component: "db-read-pool" }),
+      })
+    : undefined;
+  let restoreDbReads: () => void = () => {};
+  if (dbReads) {
+    resources.acquire("db read pool", () => dbReads.close());
+    restoreDbReads = () => dbReads.restore();
+  }
 
   const modelClasses = getRepositories().modelClasses;
 
@@ -1848,7 +1898,11 @@ async function composeStart(
       ...(slackClient ? { slackClient } : {}),
       meshChat: {
         listForActor: (actorId, opts) => {
-          if (dbReads) return dbReads.read("meshChatForActor", { actorId, options: opts });
+          if (dbReads) {
+            return dbReads.read("meshChatForActor", { actorId, options: opts }, (timing) =>
+              logSlowAsyncRead(log, "inbox_chat_context_mesh", actorId, timing)
+            );
+          }
           return timeSyncStep(log, "inbox_chat_context_mesh", { actorId }, () =>
             meshChat.listForActor(actorId, opts)
           );
@@ -2574,9 +2628,6 @@ async function composeStart(
   );
   let requestedRestartTransitionId: string | undefined;
   let updateToolDepsFor: ((selfId: string) => UpdateToolDeps) | undefined;
-  // Set once the service read pool is open (#1289, #1364).
-  let dbReads: DbReadPool | undefined;
-  let restoreDbReads: () => void = () => {};
 
   const maintenanceDrainer = new MeshDrainer(gracefulShutdown, () => mesh.activeRunThreadIds(), "");
   const maintenanceShutdown = new MaintenanceShutdownCoordinator({
@@ -4584,28 +4635,6 @@ async function composeStart(
     // them, which preserves that behavior without publishing an in-flight
     // cold cache as an authoritative empty snapshot (#527).
     await initialQuotaHistoryWarmup;
-  }
-  // Read workers open only after migrations. They serve both dashboard reads and
-  // mesh conversation context, so an expensive SQLite context query cannot
-  // monopolize the leader loop even when the dashboard is disabled.
-  // A source run has no built worker and keeps reads in-process; a built run
-  // whose worker is missing fails here instead.
-  const readWorker = bundledReadWorker();
-  if (!readWorker) {
-    log.warn("db_read_pool_unavailable", {
-      reason: "running from source; reads stay in-process",
-    });
-  }
-  dbReads = readWorker
-    ? await DbReadPool.open({
-        dbPath: meshDbPath(mcHome),
-        worker: readWorker,
-        logger: log.child({ component: "db-read-pool" }),
-      })
-    : undefined;
-  if (dbReads) {
-    resources.acquire("db read pool", () => dbReads.close());
-    restoreDbReads = () => dbReads.restore();
   }
   const dashboardServer = bindDashboard
     ? await startDashboardServer({
