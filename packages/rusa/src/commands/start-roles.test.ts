@@ -30,6 +30,7 @@ import type { FollowerActorCommand, FollowerCommand } from "../remote-instances/
 import { FollowerInstance } from "../remote-instances/follower-instance.js";
 import { createHarness, waitUntil } from "../remote-instances/harness.js";
 import {
+  CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
   EVENT_TRANSFER_CAPABILITY,
   type EventTransferFragment,
   INSTANCE_PROTOCOL_VERSION,
@@ -748,6 +749,10 @@ describe("shared startup, role authority, and local database (#1019)", () => {
 
     expect(registeredHeaders?.authorization).toBe("Bearer token-synthetic-xyz");
     expect(registeredBody?.id).toBe("follower-node-synthetic");
+    // The active `rusa start` follower entry point must offer the same upload
+    // capability that the hub requires before dispatching a follower-local
+    // Chat attachment upload (#1013).
+    expect(registeredBody?.chatAttachmentUpload).toEqual(CHAT_ATTACHMENT_UPLOAD_CAPABILITY);
     expect(registeredBody).not.toHaveProperty("instanceId");
     expect(registeredBody).not.toHaveProperty("bootId");
     expect(handles.instanceIdentity.instanceId).toBe("follower-node-synthetic");
