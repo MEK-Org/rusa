@@ -116,7 +116,10 @@ export function inboxEntryObligationRefs(
 /** Resolve and durably record the obligation one inbox selection advances. */
 export class InboxFocusResolver {
   constructor(
-    private readonly focus: InboxFocusRepository,
+    private readonly focus: Pick<
+      InboxFocusRepository,
+      "listEntryObligationIds" | "recordSelection"
+    >,
     private readonly obligations: ObligationRepository,
     private readonly meshChat: MeshChatRepository
   ) {}
