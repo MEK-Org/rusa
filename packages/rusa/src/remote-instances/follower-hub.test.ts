@@ -7,12 +7,21 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MCP_HEADERS_TIMEOUT_MS, MCP_KEEP_ALIVE_TIMEOUT_MS } from "../mcp/http-server.js";
 import type { Logger } from "../observability/logger.js";
+import { createProvider } from "./fixture-provider.js";
 import { FollowerEventQueue } from "./follower-event-queue.js";
-import { type FollowerEvent, FollowerHub } from "./follower-hub.js";
+import { type FollowerCommand, type FollowerEvent, FollowerHub } from "./follower-hub.js";
+import { FollowerInstance } from "./follower-instance.js";
 import { FollowerUpdateTriggerStore } from "./follower-update-trigger-store.js";
-import { FOLLOWER_HTTP_BODY_LIMIT_BYTES, INSTANCE_PROTOCOL_VERSION } from "./protocol.js";
+import { waitUntil } from "./harness.js";
+import {
+  COMMAND_ACK_CAPABILITY,
+  type CommandAckNegotiated,
+  FOLLOWER_HTTP_BODY_LIMIT_BYTES,
+  INSTANCE_PROTOCOL_VERSION,
+} from "./protocol.js";
 import {
   FILE_OP_TIMEOUT_MS,
+  FollowerCommandAckTracker,
   MaterialReadUnavailableError,
   RemoteInstance,
 } from "./remote-instance.js";
@@ -1658,5 +1667,416 @@ describe("workspace sweep capability (#1338)", () => {
     expect(exits).toEqual([
       { followerId: "capable", actorId: "actor-1", hostAliveDuringCallback: false },
     ]);
+  });
+});
+
+describe("lost follower command redelivery (#1371)", () => {
+  it("starts an admitted run exactly once when the poll response carrying its admission is dropped (#1371)", async () => {
+    const h = await setup();
+    const regRes = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-process-one",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(regRes.status).toBe(200);
+    const registration = (await regRes.json()) as {
+      session: string;
+      leaderToken: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(registration.commandAck?.version).toBe(1);
+    expect(typeof registration.commandAck?.streamId).toBe("string");
+    const identity = { id: "mac", session: registration.session };
+    const commandAck = new FollowerCommandAckTracker();
+    commandAck.onRegister(registration.commandAck);
+    const cwd = mkdtempSync(join(tmpdir(), "rusa-hub-1371-"));
+    let eventBatchSeq = 0;
+    let stopPolling = false;
+    let pollController: AbortController | undefined;
+    let admitRequestId: number | undefined;
+    let droppedAdmissionResponses = 0;
+    let runStarts = 0;
+    let completions = 0;
+
+    const sendCommand = (
+      host: ReturnType<FollowerHub["createHost"]>,
+      command: Parameters<ReturnType<FollowerHub["createHost"]>["send"]>[0]
+    ) => {
+      host.send(command, (error) => {
+        if (error) throw error;
+      });
+    };
+
+    const follower = new FollowerInstance(
+      cwd,
+      false,
+      (event) => {
+        const batchId = `batch-${++eventBatchSeq}`;
+        void h.post("/events", { ...identity, batchId, events: [event] }).catch(() => {});
+      },
+      createProvider
+    );
+
+    const pollLoop = (async () => {
+      while (!stopPolling) {
+        pollController = new AbortController();
+        let response: Response;
+        try {
+          response = await fetch(`${h.origin}/poll`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${h.token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ ...identity, ...commandAck.pollBody() }),
+            signal: pollController.signal,
+          });
+        } catch {
+          if (stopPolling) break;
+          continue;
+        }
+        if (!response.ok) break;
+        const commands = (await response.json()) as FollowerCommand[];
+        const carriesAdmission = commands.some(
+          (cmd) =>
+            "actorId" in cmd &&
+            cmd.message.type === "reply" &&
+            admitRequestId !== undefined &&
+            cmd.message.requestId === admitRequestId
+        );
+        if (carriesAdmission && droppedAdmissionResponses === 0) {
+          // Simulate the follower never reading this poll response (e.g. client timeout)
+          // while keeping the same session alive on subsequent polls.
+          droppedAdmissionResponses++;
+          continue;
+        }
+        commandAck.processBatch(commands, (cmd) => {
+          if ("actorId" in cmd) follower.dispatch(cmd);
+        });
+      }
+    })();
+
+    try {
+      const host = h.hub.createHost("mac", "actor-1");
+      const ready = once(host, "message");
+      host.on("message", (msg) => {
+        if (msg.type === "runStart") {
+          runStarts++;
+          return;
+        }
+        if (msg.type !== "request") return;
+        if (msg.request.op === "beforeRun") {
+          sendCommand(host, {
+            type: "reply",
+            requestId: msg.requestId,
+            value: { allowed: true },
+          });
+        } else if (msg.request.op === "prepareMount") {
+          sendCommand(host, { type: "reply", requestId: msg.requestId, value: undefined });
+        } else if (msg.request.op === "admit") {
+          admitRequestId = msg.requestId;
+          sendCommand(host, {
+            type: "reply",
+            requestId: msg.requestId,
+            value: {
+              record: {
+                id: "actor-1",
+                parentId: null,
+                handle: "test-actor",
+                charter: "test",
+                status: "active",
+                model: "fake",
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+              prompt: JSON.stringify({ parentId: "parent", charter: "test", messages: [] }),
+              selected: { provider: "instance-fixture", model: "fake" },
+              responsive: true,
+            },
+          });
+        } else if (msg.request.op === "providerAttempt" || msg.request.op === "sendMessage") {
+          sendCommand(host, { type: "reply", requestId: msg.requestId, value: undefined });
+        } else if (msg.request.op === "complete") {
+          completions++;
+          sendCommand(host, { type: "reply", requestId: msg.requestId, value: undefined });
+        }
+      });
+
+      sendCommand(host, {
+        type: "init",
+        bootstrap: {
+          id: "actor-1",
+          cwd,
+          modelConfig: [{ provider: "instance-fixture", model: "fake" }],
+          providerOptions: { delayMs: 5 },
+          actorOptions: { debounceMs: 0 },
+        },
+      });
+      expect((await ready)[0]).toMatchObject({ type: "ready" });
+
+      sendCommand(host, { type: "wake", nudge: { priority: "responsive" } });
+
+      await waitUntil(() => droppedAdmissionResponses === 1, 2_000);
+      await waitUntil(() => completions === 1, 2_000);
+      expect(runStarts).toBe(1);
+    } finally {
+      stopPolling = true;
+      pollController?.abort();
+      await pollLoop;
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("resets command sequence on a fresh stream after leader restart so new commands execute once (#1371)", async () => {
+    const commandAck = new FollowerCommandAckTracker();
+
+    // First leader instance: advance the follower's processed sequence to 3.
+    const h1 = await setup();
+    const reg1Res = await h1.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-process-one",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg1Res.status).toBe(200);
+    const reg1 = (await reg1Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(reg1.commandAck?.version).toBe(1);
+    const firstStreamId = reg1.commandAck?.streamId;
+    expect(typeof firstStreamId).toBe("string");
+    commandAck.onRegister(reg1.commandAck);
+
+    const host1 = h1.hub.createHost("mac", "actor-1");
+    for (let i = 0; i < 3; i++) {
+      host1.send({ type: "wake" }, (error) => {
+        if (error) throw error;
+      });
+    }
+    const poll1 = await h1.post("/poll", {
+      id: "mac",
+      session: reg1.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll1.status).toBe(200);
+    const batch1 = (await poll1.json()) as FollowerCommand[];
+    expect(batch1.map((c) => c.seq)).toEqual([1, 2, 3]);
+    let applied1 = 0;
+    commandAck.processBatch(batch1, () => {
+      applied1++;
+    });
+    expect(applied1).toBe(3);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: firstStreamId, ackSeq: 3 });
+
+    // Leader restarts: fresh hub and RemoteInstance with a new streamId and seq starting at 1.
+    await h1.hub.close();
+    const h2 = await setup();
+    const reg2Res = await h2.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-process-one",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg2Res.status).toBe(200);
+    const reg2 = (await reg2Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(reg2.commandAck?.version).toBe(1);
+    expect(reg2.commandAck?.streamId).not.toBe(firstStreamId);
+    commandAck.onRegister(reg2.commandAck);
+    expect(commandAck.pollBody()).toEqual({
+      commandStreamId: reg2.commandAck?.streamId,
+      ackSeq: 0,
+    });
+
+    const host2 = h2.hub.createHost("mac", "actor-1");
+    host2.send({ type: "wake" }, (error) => {
+      if (error) throw error;
+    });
+
+    // A stale streamId ack must be ignored by the new leader.
+    const stalePoll = await h2.post("/poll", {
+      id: "mac",
+      session: reg2.session,
+      commandStreamId: firstStreamId,
+      ackSeq: 3,
+    });
+    expect(stalePoll.status).toBe(200);
+    const staleBatch = (await stalePoll.json()) as FollowerCommand[];
+    expect(staleBatch).toHaveLength(1);
+    expect(staleBatch[0]?.seq).toBe(1);
+
+    // The follower's reset tracker executes seq 1 once, and ignores a redelivery of seq 1.
+    let applied2 = 0;
+    commandAck.processBatch(staleBatch, () => {
+      applied2++;
+    });
+    expect(applied2).toBe(1);
+    expect(commandAck.pollBody()).toEqual({
+      commandStreamId: reg2.commandAck?.streamId,
+      ackSeq: 1,
+    });
+    commandAck.processBatch(staleBatch, () => {
+      applied2++;
+    });
+    expect(applied2).toBe(1);
+  });
+
+  it("preserves streamId, unacked commands, and lastProcessedSeq across same-generation re-register (#1371)", async () => {
+    const h = await setup();
+    const reg1Res = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-gen-same",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg1Res.status).toBe(200);
+    const reg1 = (await reg1Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    const streamId = reg1.commandAck?.streamId;
+    expect(typeof streamId).toBe("string");
+
+    const commandAck = new FollowerCommandAckTracker();
+    commandAck.onRegister(reg1.commandAck);
+
+    const host = h.hub.createHost("mac", "actor-1");
+    host.send({ type: "wake" }, () => {});
+    const poll1 = await h.post("/poll", {
+      id: "mac",
+      session: reg1.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll1.status).toBe(200);
+    const batch1 = (await poll1.json()) as FollowerCommand[];
+    expect(batch1.map((c) => c.seq)).toEqual([1]);
+
+    // Process seq 1, then enqueue seq 2 and simulate a dropped poll + same-generation re-register.
+    const appliedSeqs: number[] = [];
+    commandAck.processBatch(batch1, (cmd) => {
+      if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+    });
+    expect(appliedSeqs).toEqual([1]);
+
+    host.send({ type: "wake" }, () => {});
+    const reg2Res = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-gen-same",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(reg2Res.status).toBe(200);
+    const reg2 = (await reg2Res.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    expect(reg2.commandAck?.streamId).toBe(streamId);
+
+    // onRegister with the same streamId preserves lastProcessedSeq = 1.
+    commandAck.onRegister(reg2.commandAck);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: streamId, ackSeq: 1 });
+
+    // Polling with the new session acknowledges seq 1 and delivers only unacked seq 2.
+    const poll2 = await h.post("/poll", {
+      id: "mac",
+      session: reg2.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll2.status).toBe(200);
+    const batch2 = (await poll2.json()) as FollowerCommand[];
+    expect(batch2.map((c) => c.seq)).toEqual([2]);
+    commandAck.processBatch(batch2, (cmd) => {
+      if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+    });
+    expect(appliedSeqs).toEqual([1, 2]);
+  });
+
+  it("acks a throwing command once, redelivers the next command once, and drains the leader queue (#1371)", async () => {
+    const h = await setup();
+    const regRes = await h.post("/register", {
+      id: "mac",
+      platform: "darwin",
+      pid: 123,
+      generation: "mac-gen-throw",
+      protocolVersion: INSTANCE_PROTOCOL_VERSION,
+      commandAck: COMMAND_ACK_CAPABILITY,
+    });
+    expect(regRes.status).toBe(200);
+    const reg = (await regRes.json()) as {
+      session: string;
+      commandAck?: CommandAckNegotiated;
+    };
+    const streamId = reg.commandAck?.streamId;
+    expect(typeof streamId).toBe("string");
+
+    const commandAck = new FollowerCommandAckTracker();
+    commandAck.onRegister(reg.commandAck);
+
+    const host = h.hub.createHost("mac", "actor-1");
+    host.send({ type: "wake" }, () => {});
+    host.send({ type: "wake" }, () => {});
+
+    // First poll delivers [seq 1, seq 2].
+    const poll1 = await h.post("/poll", {
+      id: "mac",
+      session: reg.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll1.status).toBe(200);
+    const batch1 = (await poll1.json()) as FollowerCommand[];
+    expect(batch1.map((c) => c.seq)).toEqual([1, 2]);
+
+    // seq 1 throws synchronously inside apply(); seq 2 is not reached in this batch.
+    const appliedSeqs: number[] = [];
+    expect(() =>
+      commandAck.processBatch(batch1, (cmd) => {
+        if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+        if (cmd.seq === 1) throw new Error("deterministic dispatch rejection");
+      })
+    ).toThrow("deterministic dispatch rejection");
+    expect(appliedSeqs).toEqual([1]);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: streamId, ackSeq: 1 });
+
+    // Following poll acks seq 1 and redelivers only seq 2.
+    const poll2 = await h.post("/poll", {
+      id: "mac",
+      session: reg.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll2.status).toBe(200);
+    const batch2 = (await poll2.json()) as FollowerCommand[];
+    expect(batch2.map((c) => c.seq)).toEqual([2]);
+
+    commandAck.processBatch(batch2, (cmd) => {
+      if (cmd.seq !== undefined) appliedSeqs.push(cmd.seq);
+    });
+    expect(appliedSeqs).toEqual([1, 2]);
+    expect(commandAck.pollBody()).toEqual({ commandStreamId: streamId, ackSeq: 2 });
+
+    // Third poll with ackSeq 2 drains the leader's retained queue; enqueueing a
+    // third command proves seq 1 and seq 2 are gone and only seq 3 is delivered.
+    host.send({ type: "wake" }, () => {});
+    const poll3 = await h.post("/poll", {
+      id: "mac",
+      session: reg.session,
+      ...commandAck.pollBody(),
+    });
+    expect(poll3.status).toBe(200);
+    const batch3 = (await poll3.json()) as FollowerCommand[];
+    expect(batch3.map((c) => c.seq)).toEqual([3]);
   });
 });
