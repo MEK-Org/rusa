@@ -1,4 +1,4 @@
-/** Pi 0.99.2 only waits ten seconds for direct MCP servers and swallows hook
+/** Pi 1.4.0 only waits ten seconds for direct MCP servers and swallows hook
  * exceptions. Exit the fresh process before inference if any required namespace
  * has no registered tool. This intentionally rejects empty tool servers too.
  */
