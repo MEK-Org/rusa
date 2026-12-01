@@ -557,3 +557,16 @@ logs `slow_async_read` at `warn` after its promise settles. The record carries
 `slow_sync_step`: it says the request waited or ran slowly away from the leader
 thread, not that the leader event loop was held. A mesh `chatContext` read uses
 `step: "inbox_chat_context_mesh"` on this path.
+
+## Chat context timeouts
+
+When a selected chat entry's `chatContext` fetch does not settle within the
+10 s bound, the `start` component logs `chat_context_timeout` at `warn` with
+`actorId`, `entryId`, `conversation` and `timeoutMs`. The event means the
+selection returned without that conversation's `chatContext`: the named entry
+carries `chatContextError` instead, and the record also covers every later entry
+in the same selection that points at it through `sameAsEntryId`. For a mesh conversation this record
+is the leader-side partner of `slow_async_read` with
+`step: "inbox_chat_context_mesh"`: it arrives at the bound, while
+`slow_async_read` arrives when the worker read finally settles. Pair the two by
+`actorId`.

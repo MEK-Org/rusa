@@ -541,7 +541,6 @@ describe("chat context on selection", () => {
           entryId: "entry-1",
           conversation: "mesh:peer",
           timeoutMs: 10,
-          chatContextDropped: true,
         },
       },
     ]);

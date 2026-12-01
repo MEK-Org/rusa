@@ -281,9 +281,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
  * Entries in the same conversation share one fetch; later ones point at the
  * first. A failed fetch is reported on the entry and never fails the selection,
  * which has already committed. A timed-out fetch additionally writes one
- * `chat_context_timeout` record stating that `chatContext` was dropped from
- * the response, so production can tell a starved context apart from a fetched
- * one without reading the entry (#1364).
+ * `chat_context_timeout` record: the event itself means `chatContext` was
+ * dropped from the response (the entry carries `chatContextError` instead),
+ * so production can tell a starved context apart from a fetched one without
+ * reading the entry (#1364). The record names the first entry of the
+ * conversation and covers every later entry that points at it through
+ * `sameAsEntryId`, since those share the dropped fetch.
  */
 export async function attachChatContext(
   entries: SelectedInboxEntry[],
@@ -326,14 +329,12 @@ export async function attachChatContext(
     } catch (err) {
       if (err instanceof ChatContextTimeoutError) {
         // A timed-out fetch reports `chatContextError` on the entry instead of
-        // a `chatContext` window, so the context is always dropped on this
-        // path; the field states that on the record either way.
+        // a `chatContext` window; the event name carries that it was dropped.
         log.warn("chat_context_timeout", {
           actorId,
           entryId: entry.id,
           conversation: target.key,
           timeoutMs,
-          chatContextDropped: true,
         });
       }
       result.push({
