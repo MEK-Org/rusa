@@ -6,9 +6,9 @@ inference credential. It is separate from CI and production registration.
 
 ## Pins and setup
 
-Observed on Linux x64, 2026-11-30. Use the temporary Node below so the receipt
-records a reproducible `/tmp` executable path without touching the service
-runtime.
+Observed on Linux x64, 2026-11-30. Pi 1.4.0 declares `engines.node: ">=22.19.0"`,
+so the probe uses the pinned temporary Node below and leaves the service runtime
+unchanged.
 
 * Pi: `@earendil-works/pi-coding-agent@1.4.0`, source
   `4a080252f06caf63a525d7873c5d94d3c23887e0`.
@@ -21,7 +21,7 @@ From the repository root, with curl, tar, sha256sum, sha512sum, pnpm and the
 repository dependencies installed:
 
 ```sh
-probe_dir=$(mktemp -d)
+probe_dir=$(mktemp -d /tmp/pi-140-probe-XXXXXX)
 export probe_dir
 curl --fail --location https://nodejs.org/dist/v22.19.0/node-v22.19.0-linux-x64.tar.xz -o "$probe_dir/node.tar.xz"
 echo "c0649af18e6a24f6fe5535a3e86b341dd49a8e71117c8b68bde973ef834f16f2  $probe_dir/node.tar.xz" | sha256sum -c -
@@ -31,16 +31,18 @@ echo "678d4ba59df2607482fd4529b3a32bdfd50c14fc07f1e9612411bd0d8d4fee4bb3b04e6a48
 tar -xzf "$probe_dir/pi.tgz" -C "$probe_dir" --no-same-owner
 env -i NODE_COMPILE_CACHE="$probe_dir/version-compile-cache" "$probe_dir/node-v22.19.0-linux-x64/bin/node" "$probe_dir/package/dist/bundle/cli.js" --version
 pnpm --filter rusa exec tsup src/providers/subprocess-execution.ts --format esm --no-config --out-dir "$probe_dir/supervisor"
-"$probe_dir/node-v22.19.0-linux-x64/bin/node" docs/spikes/808-pi-offline/probe.mjs "$probe_dir/supervisor/subprocess-execution.js" "$probe_dir/node-v22.19.0-linux-x64/bin/node" "$probe_dir/package/dist/bundle/cli.js" > "$probe_dir/receipt.jsonl"
+node docs/spikes/808-pi-offline/probe.mjs "$probe_dir/supervisor/subprocess-execution.js" "$probe_dir/node-v22.19.0-linux-x64/bin/node" "$probe_dir/package/dist/bundle/cli.js" > "$probe_dir/receipt.jsonl"
 cat "$probe_dir/receipt.jsonl"
 ```
 
 Stop on any failed command. Retain the receipt, then remove the temporary prefix
-when finished. Downloads require network access; the published 1.4.0 tarball
-has no `npm-shrinkwrap.json` and `dist/bundle/cli.js` runs directly without
-`npm ci`. The RPC launch uses an explicitly empty inherited environment plus
-only the six entries logged in the receipt. `PI_OFFLINE` is not a network
-sandbox.
+when finished (each run's random `probe_dir` suffix in the receipt will differ).
+Downloads require network access; the published 1.4.0 tarball has no
+`npm-shrinkwrap.json` and `dist/bundle/cli.js` runs directly without `npm ci`
+for this `--no-extensions` offline probe (reusing the unpacked package with
+extensions would still need external dependencies such as `jiti`). The RPC
+launch uses an explicitly empty inherited environment plus only the six entries
+logged in the receipt. `PI_OFFLINE` is not a network sandbox.
 
 ## Observations and limits
 
