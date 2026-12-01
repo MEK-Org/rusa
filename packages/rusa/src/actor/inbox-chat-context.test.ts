@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { FakeChatClient } from "../chat/fake.js";
 import type { MeshChat } from "../db/repositories/mesh-chat-repository.js";
+import type { Logger } from "../observability/logger.js";
 import type { InboxEntry } from "../repositories/inbox-repository.js";
 import type { SlackMessage } from "../slack/slack-client.js";
 import {
@@ -56,6 +57,21 @@ function gchatReply(id: string, threadId: string, n: number, sender: string, tex
 
 function windowOf(entry: { chatContext?: unknown }): ChatContextWindow {
   return entry.chatContext as ChatContextWindow;
+}
+
+function recordingLogger(): {
+  logger: Logger;
+  records: { level: string; event: string; fields?: unknown }[];
+} {
+  const records: { level: string; event: string; fields?: unknown }[] = [];
+  const logger: Logger = {
+    debug: (event, fields) => records.push({ level: "debug", event, fields }),
+    info: (event, fields) => records.push({ level: "info", event, fields }),
+    warn: (event, fields) => records.push({ level: "warn", event, fields }),
+    error: (event, fields) => records.push({ level: "error", event, fields }),
+    child: () => logger,
+  };
+  return { logger, records };
 }
 
 describe("chat context on selection", () => {
@@ -499,5 +515,53 @@ describe("chat context on selection", () => {
 
     const [unconfigured] = await attachChatContext([chatEntry], "actor-a", {});
     expect(unconfigured?.chatContextError).toMatch(/not configured/);
+  });
+
+  it("logs a record when the context times out, stating chatContext was dropped (#1364)", async () => {
+    const { logger, records } = recordingLogger();
+    const meshEntry = makeEntry({
+      source: "mesh:peer",
+      payload: { type: "mesh.message", fromId: "peer", messageId: "m1" },
+    });
+    const [slow] = await attachChatContext(
+      [meshEntry],
+      "actor-a",
+      { meshChat: { listForActor: () => new Promise(() => {}) }, log: logger },
+      undefined,
+      10
+    );
+    expect(slow?.chatContextError).toBe("chat context timed out after 10ms");
+    expect(slow?.chatContext).toBeUndefined();
+    expect(records).toEqual([
+      {
+        level: "warn",
+        event: "chat_context_timeout",
+        fields: {
+          actorId: "actor-a",
+          entryId: "entry-1",
+          conversation: "mesh:peer",
+          timeoutMs: 10,
+          chatContextDropped: true,
+        },
+      },
+    ]);
+  });
+
+  it("logs nothing when the backend fails inside the timeout", async () => {
+    const { logger, records } = recordingLogger();
+    const [failed] = await attachChatContext(
+      [makeEntry({ payload: { type: "gchat.message", spaceName: SPACE } })],
+      "actor-a",
+      {
+        chatClient: {
+          listMessages: async () => {
+            throw new Error("HTTP 403");
+          },
+        },
+        log: logger,
+      }
+    );
+    expect(failed?.chatContextError).toBe("HTTP 403");
+    expect(records).toEqual([]);
   });
 });
