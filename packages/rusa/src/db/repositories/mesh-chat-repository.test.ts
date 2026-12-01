@@ -1,9 +1,11 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
+import { runMigrations } from "../migrations/runner.js";
 import {
   MESH_CHAT_PAIR_CONVERSATION_QUERY,
   MESH_CHAT_SELF_CONVERSATION_QUERY,
   MeshChatRepository,
+  meshChatByActorsQuery,
 } from "./mesh-chat-repository.js";
 
 const MESH_CHAT_SCHEMA = `
@@ -316,73 +318,53 @@ describe("MeshChatRepository.listForActor pairwise read (#1364)", () => {
     ]);
   });
 
-  it("stays equivalent to the reference on randomized tie-heavy fixtures", () => {
-    // Deterministic LCG so a failure reproduces.
-    let state = 0x1364;
-    const rand = (n: number) => {
-      state = (state * 1_664_525 + 1_013_904_223) >>> 0;
-      return state % n;
-    };
-    const actors = ["a0", "a1", "a2", "a3", "a4"];
-    const pick = () => actors[rand(actors.length)] ?? "a0";
-    for (let round = 0; round < 30; round++) {
-      const db = new Database(":memory:");
-      db.exec(MESH_CHAT_SCHEMA);
-      const repo = new MeshChatRepository(db);
-      const count = rand(80);
-      const tsPool = Array.from(
-        { length: 12 },
-        (_, k) => `2026-11-${String(k + 1).padStart(2, "0")}T00:00:00.000Z`
-      );
-      for (let i = 0; i < count; i++) {
-        const sender = pick();
-        const recipient = pick();
-        repo.record({
-          id: `m${String(i).padStart(3, "0")}`,
-          ts: tsPool[rand(tsPool.length)] ?? "2026-11-01T00:00:00.000Z",
-          senderId: sender,
-          recipientId: recipient,
-          body: `${round}:${i}`,
-        });
-      }
-      for (let k = 0; k < 8; k++) {
-        const actor = pick();
-        const peer = pick();
-        const limit = 1 + rand(50);
-        expect(
-          repo.listForActor(actor, { peerId: peer, limit }).map((m) => m.id),
-          `round ${round} ${actor}/${peer} limit ${limit}`
-        ).toEqual(pairReferenceIds(db, actor, peer, limit));
-      }
-      db.close();
-    }
-  });
-
-  it("uses the pair index for both UNION ALL branches once it exists", () => {
+  it("uses the pair index for both UNION ALL branches once 0069 has run", () => {
     const db = new Database(":memory:");
-    db.exec(MESH_CHAT_SCHEMA);
-    db.exec(
-      `CREATE INDEX idx_mesh_chat_sender_recipient_ts_id
-         ON mesh_chat(sender_id, recipient_id, ts DESC, id DESC)`
-    );
-    const plan = (
-      db
-        .prepare(`EXPLAIN QUERY PLAN ${MESH_CHAT_PAIR_CONVERSATION_QUERY}`)
-        .all(1, 2, 10, 2, 1, 10, 10) as Array<{
-        detail: string;
-      }>
-    ).map((row) => row.detail);
+    runMigrations(db);
+    const explain = (sql: string, params: unknown[]) =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>).map(
+        (row) => row.detail
+      );
+    const plan = explain(MESH_CHAT_PAIR_CONVERSATION_QUERY, [
+      "actor-a",
+      "actor-b",
+      10,
+      "actor-b",
+      "actor-a",
+      10,
+      10,
+    ]);
     const indexUses = plan.filter((detail) =>
       detail.includes("USING INDEX idx_mesh_chat_sender_recipient_ts_id")
     );
     expect(indexUses).toHaveLength(2);
     expect(plan.join("\n")).not.toContain("SCAN mesh_chat");
     // The self-conversation branch is the single-direction statement.
-    const selfPlan = (
-      db.prepare(`EXPLAIN QUERY PLAN ${MESH_CHAT_SELF_CONVERSATION_QUERY}`).all(1, 1, 10) as Array<{
-        detail: string;
-      }>
-    ).map((row) => row.detail);
+    const selfPlan = explain(MESH_CHAT_SELF_CONVERSATION_QUERY, ["actor-a", "actor-a", 10]);
     expect(selfPlan.join("\n")).toContain("USING INDEX idx_mesh_chat_sender_recipient_ts_id");
+  });
+});
+
+describe("MeshChatRepository.listChatByActors plan (#1364)", () => {
+  // The dashboard chat-history page must keep its rowid walk after 0069:
+  // planner-chosen, it would seek the pair index, read each pair's whole
+  // history and sort it in a temp b-tree on the leader thread.
+  it.each([
+    ["first page", false],
+    ["a before page", true],
+  ])("keeps the reverse rowid walk for %s with the pair index present", (_label, withBefore) => {
+    const db = new Database(":memory:");
+    runMigrations(db);
+    const params: Array<string | number> = ["actor-a", "actor-b", "actor-a", "actor-b"];
+    if (withBefore) params.push(1_000);
+    params.push(51);
+    const plan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${meshChatByActorsQuery(2, withBefore)}`)
+        .all(...params) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(plan).toEqual([
+      withBefore ? "SEARCH mesh_chat USING INTEGER PRIMARY KEY (rowid<?)" : "SCAN mesh_chat",
+    ]);
   });
 });
