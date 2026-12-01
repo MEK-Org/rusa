@@ -1,5 +1,6 @@
 import type { ChatClient, ChatReadMessage } from "../chat/types.js";
 import type { MeshChat } from "../db/repositories/mesh-chat-repository.js";
+import { type Logger, nullLogger } from "../observability/logger.js";
 import type { InboxEntry } from "../repositories/inbox-repository.js";
 import { VOICE_INBOX_PAYLOAD_TYPE } from "../runtime/run-manager.js";
 import type { SlackClient } from "../slack/slack-client.js";
@@ -51,6 +52,8 @@ export interface InboxChatContextSources {
       opts?: { peerId?: string; limit?: number }
     ) => MeshChat[] | Promise<MeshChat[]>;
   };
+  /** Where a timeout record is written. Omitted: nothing is logged. */
+  log?: Logger;
 }
 
 export interface ChatContextBounds {
@@ -250,10 +253,23 @@ export function boundChatContext(
   return { messages: kept, omittedForBytes };
 }
 
+/**
+ * The rejection a timed-out context load raises. Its own type is what lets the
+ * catch below tell a slow backend (worth a `chat_context_timeout` record,
+ * #1364) apart from a backend that failed on its own (already reported on the
+ * entry as `chatContextError`).
+ */
+class ChatContextTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`chat context timed out after ${ms}ms`);
+    this.name = "ChatContextTimeoutError";
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`chat context timed out after ${ms}ms`)), ms);
+    timer = setTimeout(() => reject(new ChatContextTimeoutError(ms)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -264,7 +280,13 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
  * conversation, both sides, literal. Non-chat entries pass through unchanged.
  * Entries in the same conversation share one fetch; later ones point at the
  * first. A failed fetch is reported on the entry and never fails the selection,
- * which has already committed.
+ * which has already committed. A timed-out fetch additionally writes one
+ * `chat_context_timeout` record: the event itself means `chatContext` was
+ * dropped from the response (the entry carries `chatContextError` instead),
+ * so production can tell a starved context apart from a fetched one without
+ * reading the entry (#1364). The record names the first entry of the
+ * conversation and covers every later entry that points at it through
+ * `sameAsEntryId`, since those share the dropped fetch.
  */
 export async function attachChatContext(
   entries: SelectedInboxEntry[],
@@ -273,6 +295,7 @@ export async function attachChatContext(
   bounds: ChatContextBounds = DEFAULT_BOUNDS,
   timeoutMs: number = CHAT_CONTEXT_TIMEOUT_MS
 ): Promise<SelectedInboxEntry[]> {
+  const log = sources.log ?? nullLogger;
   const firstEntryByKey = new Map<string, string>();
   const result: SelectedInboxEntry[] = [];
   for (const entry of entries) {
@@ -304,6 +327,16 @@ export async function attachChatContext(
         },
       });
     } catch (err) {
+      if (err instanceof ChatContextTimeoutError) {
+        // A timed-out fetch reports `chatContextError` on the entry instead of
+        // a `chatContext` window; the event name carries that it was dropped.
+        log.warn("chat_context_timeout", {
+          actorId,
+          entryId: entry.id,
+          conversation: target.key,
+          timeoutMs,
+        });
+      }
       result.push({
         ...entry,
         chatContextError: err instanceof Error ? err.message : String(err),
