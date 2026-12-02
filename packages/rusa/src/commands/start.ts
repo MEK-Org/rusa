@@ -1896,6 +1896,7 @@ async function composeStart(
     return {
       ...(chatClient ? { chatClient } : {}),
       ...(slackClient ? { slackClient } : {}),
+      log,
       meshChat: {
         listForActor: (actorId, opts) => {
           if (dbReads) {

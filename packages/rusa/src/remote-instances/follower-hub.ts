@@ -62,6 +62,12 @@ function offersChatAttachmentUpload(body: Record<string, unknown>): boolean {
   return typeof offer === "object" && offer !== null && offer.version === 1;
 }
 
+/** Whether a `/register` body offers leader→follower command acknowledgements (#1371). */
+function offersCommandAck(body: Record<string, unknown>): boolean {
+  const offer = body.commandAck as { version?: unknown } | null | undefined;
+  return typeof offer === "object" && offer !== null && offer.version === 1;
+}
+
 export interface FollowerInfo {
   id: string;
   platform: string;
@@ -80,10 +86,14 @@ export interface FollowerActorCommand {
   message: LeaderCommand;
 }
 
-export type FollowerCommand =
+export type FollowerCommand = (
   | FollowerActorCommand
   | FollowerUpdateCommand
-  | FollowerWorkspaceSweepCommand;
+  | FollowerWorkspaceSweepCommand
+) & {
+  /** Per-stream monotonic sequence number when `commandAck` is negotiated (#1371). */
+  seq?: number;
+};
 
 export interface FollowerEvent {
   eventId: string;
@@ -728,6 +738,8 @@ export class FollowerHub {
           });
           // The same process offers the same capabilities; update them before
           // registration listeners run so listeners see the current offer.
+          // `commandAck` stays fixed for the RemoteInstance's stream lifetime so
+          // `this.commands` never mixes unsequenced and sequenced entries.
           existing.boundedExecution = offersBoundedExecution(body);
           existing.workspaceSweep = offersWorkspaceSweep(body);
           existing.chatAttachmentUpload = offersChatAttachmentUpload(body);
@@ -747,6 +759,9 @@ export class FollowerHub {
               ? { boundedExecution: BOUNDED_EXECUTION_CAPABILITY }
               : {}),
             ...(existing.workspaceSweep ? { workspaceSweep: WORKSPACE_SWEEP_CAPABILITY } : {}),
+            ...(existing.commandAck
+              ? { commandAck: { version: 1, streamId: existing.commandStreamId } }
+              : {}),
           });
           return;
         }
@@ -773,6 +788,7 @@ export class FollowerHub {
       follower.boundedExecution = offersBoundedExecution(body);
       follower.workspaceSweep = offersWorkspaceSweep(body);
       follower.chatAttachmentUpload = offersChatAttachmentUpload(body);
+      follower.commandAck = offersCommandAck(body);
       this.followers.set(follower.id, follower);
       this.staleFollowerIds.delete(follower.id);
       this.log.info("follower_connected", {
@@ -796,6 +812,9 @@ export class FollowerHub {
         eventTransfer: this.eventTransfers.capability,
         ...(follower.boundedExecution ? { boundedExecution: BOUNDED_EXECUTION_CAPABILITY } : {}),
         ...(follower.workspaceSweep ? { workspaceSweep: WORKSPACE_SWEEP_CAPABILITY } : {}),
+        ...(follower.commandAck
+          ? { commandAck: { version: 1, streamId: follower.commandStreamId } }
+          : {}),
       });
       return;
     }
@@ -819,6 +838,7 @@ export class FollowerHub {
         reply(res, 409, { error: "Poll already pending" });
         return;
       }
+      follower.acknowledgeCommands(body.commandStreamId, body.ackSeq);
       follower.poll = res;
       res.on("close", () => {
         if (follower.poll === res) follower.poll = undefined;
