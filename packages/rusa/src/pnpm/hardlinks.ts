@@ -35,6 +35,12 @@ export interface PnpmRelinkResult {
   stopped: boolean;
 }
 
+/** ENOENT/ENOTDIR: the path is not there (as opposed to unreadable). */
+function isAbsent(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await stat(path);
@@ -97,8 +103,11 @@ export async function readPnpmStoreDirFromModulesYaml(projectDir: string): Promi
   let text: string;
   try {
     text = await readFile(join(projectDir, "node_modules", ".modules.yaml"), "utf8");
-  } catch {
-    return null;
+  } catch (err) {
+    // Only an absent manifest falls back to the default store; a manifest that
+    // exists but cannot be read is an error, as it was before #1379.
+    if (isAbsent(err)) return null;
+    throw err;
   }
   const match = /^storeDir:\s*(.+)\s*$/m.exec(text);
   return match ? match[1].trim().replace(/^['"]|['"]$/g, "") : null;
@@ -172,39 +181,37 @@ export async function relinkPnpmProject(opts: {
       continue;
     }
     const storeFile = await pnpmStoreFileForContent(file, opts.storeDir);
-    if (!(await exists(storeFile))) {
+    // One stat of the store file answers both "is it there" and "is it already
+    // this file" (`before` is the file's own stat).
+    const storeStat = await stat(storeFile).catch(() => null);
+    if (storeStat === null) {
       result.missingStoreFile += 1;
       continue;
     }
-    if (await sameFile(file, storeFile)) {
+    if (storeStat.dev === before.dev && storeStat.ino === before.ino) {
       result.alreadyLinked += 1;
       continue;
     }
-    // Everything below ran across awaits, so the worker may have started a run
-    // and a writer may have changed the file since it was hashed. Both are
-    // re-checked as the very last step before the change: in a dry run before
-    // counting, otherwise after the store link is staged at a temporary name
-    // and immediately before the single atomic rename that swaps it in.
-    const unsafeNow = async (): Promise<"stop" | "changed" | null> => {
-      if (opts.shouldStop?.()) return "stop";
-      // Replace the file only if it is still the same unlinked file with the
-      // same size and mtime, so a writer's content is never swapped for the
-      // store's. This catches replacement (new inode) and resizing writes; a
-      // same-size in-place rewrite inside one filesystem timestamp tick is not
-      // visible to stat. Workers with runs are excluded, so nothing should be
-      // writing here.
+    // Everything above ran across awaits. The caller keeps the worker from
+    // starting runs for the whole pass (ActorMesh.holdRuns); as a backstop,
+    // liveness and the file's stat are re-checked as the last step before the
+    // change: in a dry run before counting, otherwise after the store link is
+    // staged at a temporary name and immediately before the single rename.
+    //
+    // Replace the file only if it is still the same unlinked file with the
+    // same size and mtime, so a writer's content is never swapped for the
+    // store's. This catches replacement (new inode) and resizing writes; a
+    // same-size in-place rewrite inside one filesystem timestamp tick is not
+    // visible to stat.
+    const changedSinceHash = async (): Promise<boolean> => {
       const current = await stat(file).catch(() => null);
-      if (
+      return (
         current === null ||
         current.ino !== before.ino ||
         current.nlink !== before.nlink ||
         current.size !== before.size ||
         current.mtimeMs !== before.mtimeMs
-      ) {
-        return "changed";
-      }
-      // The stat itself yielded; this synchronous read is the final word.
-      return opts.shouldStop?.() ? "stop" : null;
+      );
     };
     const stopBeforeChange = () => {
       result.scanned -= 1;
@@ -212,12 +219,13 @@ export async function relinkPnpmProject(opts: {
     };
 
     if (opts.dryRun) {
-      const unsafe = await unsafeNow();
-      if (unsafe === "stop") {
+      const changed = await changedSinceHash();
+      // Synchronous, with no await between it and the count.
+      if (opts.shouldStop?.()) {
         stopBeforeChange();
         break;
       }
-      if (unsafe === "changed") result.failed += 1;
+      if (changed) result.failed += 1;
       else result.relinked += 1;
       continue;
     }
@@ -227,13 +235,19 @@ export async function relinkPnpmProject(opts: {
       unlink(tmp).catch(() => {
         /* absent */
       });
+    if (opts.shouldStop?.()) {
+      stopBeforeChange();
+      break;
+    }
     try {
       await dropTmp();
       await link(storeFile, tmp);
-      const unsafe = await unsafeNow();
-      if (unsafe !== null) {
+      const changed = await changedSinceHash();
+      // Synchronous, with no await between it and issuing the rename.
+      const stop = opts.shouldStop?.() === true;
+      if (stop || changed) {
         await dropTmp();
-        if (unsafe === "stop") {
+        if (stop) {
           stopBeforeChange();
           break;
         }

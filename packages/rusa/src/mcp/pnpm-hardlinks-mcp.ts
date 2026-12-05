@@ -66,14 +66,17 @@ export class PnpmRelinkInvariantError extends Error {
       .flatMap((worker) =>
         worker.projects
           .filter((project) => project.failed > 0 || project.invariantProblems > 0)
-          .concat(
-            worker.interruptedProject && worker.interruptedProject.failed > 0
-              ? [{ ...worker.interruptedProject, invariantProblems: 0 }]
-              : []
-          )
           .map(
             (project) =>
               `${worker.workerId}:${project.projectDir} failed=${project.failed} missingStore=${project.missingStoreFile} invariantProblems=${project.invariantProblems}`
+          )
+          .concat(
+            worker.interruptedProject && worker.interruptedProject.failed > 0
+              ? [
+                  // Its invariant was never sampled, so say so instead of "0".
+                  `${worker.workerId}:${worker.interruptedProject.projectDir} failed=${worker.interruptedProject.failed} missingStore=${worker.interruptedProject.missingStoreFile} invariant=unchecked (interrupted)`,
+                ]
+              : []
           )
       )
       .slice(0, 10)
@@ -86,8 +89,11 @@ async function workerIds(workersDir: string): Promise<string[]> {
   let entries: string[];
   try {
     entries = await readdir(workersDir);
-  } catch {
-    return [];
+  } catch (err) {
+    // No workers dir means no workers; an unreadable one is an error, so an
+    // operator never mistakes it for an empty host.
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return [];
+    throw err;
   }
   const ids: string[] = [];
   for (const entry of entries) {

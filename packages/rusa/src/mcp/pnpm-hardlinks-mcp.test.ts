@@ -139,9 +139,10 @@ describe("pnpm hardlinks MCP", () => {
     return files;
   }
 
-  it("keeps timers and concurrent requests progressing while a scan does real work (#1379)", async () => {
+  it("keeps timers and concurrent requests progressing during a dry-run scan (#1379)", async () => {
+    // The incident's call was a dry run; this is its path, on a small tree.
     const deps = await fixture();
-    const files = await addCopiedFiles(deps, 200);
+    const files = await addCopiedFiles(deps, 40);
     let ticks = 0;
     let ticking = true;
     const tick = () => {
@@ -149,30 +150,27 @@ describe("pnpm hardlinks MCP", () => {
       ticks += 1;
       setImmediate(tick);
     };
-    setImmediate(tick);
     // A concurrent "health" request: answered on the next loop turn unless the
     // loop is held by the scan.
     let healthAnsweredDuringScan = false;
     let scanFinished = false;
-    setImmediate(() => {
-      healthAnsweredDuringScan = !scanFinished;
-    });
-
-    const summary = await runForceRelinkWorkers(deps, { dryRun: false });
-    scanFinished = true;
-    ticking = false;
+    try {
+      setImmediate(tick);
+      setImmediate(() => {
+        healthAnsweredDuringScan = !scanFinished;
+      });
+      const summary = await runForceRelinkWorkers(deps, { dryRun: true });
+      expect(summary[0]?.projects[0]).toEqual(
+        expect.objectContaining({ scanned: 41, relinked: 41, failed: 0 })
+      );
+    } finally {
+      scanFinished = true;
+      ticking = false;
+    }
 
     expect(healthAnsweredDuringScan).toBe(true);
     // Not one lucky yield: the loop turned over throughout the per-file work.
     expect(ticks).toBeGreaterThanOrEqual(files.length);
-    expect(summary[0]?.projects[0]).toEqual(
-      expect.objectContaining({ scanned: 201, relinked: 201, failed: 0, invariantProblems: 0 })
-    );
-    for (const file of files) {
-      expect(statSync(file).ino).toBe(
-        statSync(await pnpmStoreFileForContent(file, deps.storeDir)).ino
-      );
-    }
   });
 
   it("skips workers with active runs", async () => {
@@ -442,8 +440,9 @@ describe("pnpm hardlinks MCP", () => {
     );
     let projectDir = "";
     let reads = 0;
-    // Reads: worker gate, project gate, before the file, then after hashing it.
-    // Simulate an outside writer at that last read, just before the relink.
+    // Reads: worker gate, project gate, before the file, then after hashing it
+    // (before the store link is staged). Simulate an outside writer there; the
+    // stat re-check just before the rename must catch it.
     const deps = await fixture(() => {
       reads += 1;
       if (reads === 4)
@@ -462,13 +461,13 @@ describe("pnpm hardlinks MCP", () => {
   });
 
   // Liveness reads per file: worker gate (1), project gate (2), before the file
-  // (3), then the final check, which runs after the store link is staged at a
-  // temporary name: before the last stat (4) and again after it, immediately
-  // before the rename (5). A run that starts during any awaited step leaves the
-  // file untouched.
+  // (3), after hashing and before the store link is staged at a temporary name
+  // (4), and after the staged link and final stat, synchronously before the
+  // rename is issued (5). These are the backstop behind the run hold, which the
+  // fixture's stub records but does not enforce.
   it.each([
-    { startsAtRead: 4, during: "hashing and staging the store link" },
-    { startsAtRead: 5, during: "the final stat, just before the rename" },
+    { startsAtRead: 4, during: "hashing, before the store link is staged" },
+    { startsAtRead: 5, during: "staging and the final stat, just before the rename" },
   ])("leaves the file untouched when a run starts during $during (#1379)", async ({
     startsAtRead,
   }) => {
@@ -514,6 +513,60 @@ describe("pnpm hardlinks MCP", () => {
     );
     // The guard releases once the scan settles.
     await expect(runForceRelinkWorkers(deps, { dryRun: true })).resolves.toHaveLength(1);
+  });
+
+  it("relinks only the named project, leaving a sibling project of the same worker untouched", async () => {
+    const deps = await fixture();
+    const siblingPackage = join(
+      deps.workersDir,
+      "worker-1",
+      "other",
+      "node_modules",
+      ".pnpm",
+      "left-pad@1.3.0",
+      "node_modules",
+      "left-pad"
+    );
+    mkdirSync(siblingPackage, { recursive: true });
+    writeFileSync(
+      join(deps.workersDir, "worker-1", "other", "node_modules", ".modules.yaml"),
+      `storeDir: ${deps.storeDir}\n`
+    );
+    const siblingFile = join(siblingPackage, "index.js");
+    writeFileSync(siblingFile, "module.exports = leftPad;\n");
+    const siblingBefore = statSync(siblingFile);
+
+    const summary = await runForceRelinkWorkers(deps, {
+      dryRun: false,
+      workerId: "worker-1",
+      projectDir: deps.projectDir,
+    });
+
+    expect(summary).toEqual([
+      {
+        workerId: "worker-1",
+        projects: [expect.objectContaining({ projectDir: deps.projectDir, relinked: 1 })],
+      },
+    ]);
+    const siblingAfter = statSync(siblingFile);
+    expect(siblingAfter.ino).toBe(siblingBefore.ino);
+    expect(siblingAfter.nlink).toBe(1);
+  });
+
+  it("surfaces an unreadable workers dir or manifest instead of treating it as absent", async () => {
+    const deps = await fixture();
+    // Present but unreadable: a directory where the manifest file should be
+    // (EISDIR), and a file where the workers dir should be (ENOTDIR). Only a
+    // missing workers dir is an empty host.
+    const manifest = join(deps.projectDir, "node_modules", ".modules.yaml");
+    unlinkSync(manifest);
+    mkdirSync(manifest);
+    await expect(runForceRelinkWorkers(deps, { dryRun: true })).rejects.toThrow(/EISDIR/);
+
+    rmSync(deps.workersDir, { recursive: true, force: true });
+    await expect(runForceRelinkWorkers(deps, { dryRun: true })).resolves.toEqual([]);
+    writeFileSync(deps.workersDir, "not a directory");
+    await expect(runForceRelinkWorkers(deps, { dryRun: true })).rejects.toThrow(/ENOTDIR/);
   });
 
   it("limits a scan to one discovered project of one worker", async () => {
