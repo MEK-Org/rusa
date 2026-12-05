@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, type Stats } from "node:fs";
 import { link, mkdir, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { resolvePnpmStorePath } from "../providers/sandbox.js";
@@ -162,8 +162,9 @@ export async function relinkPnpmProject(opts: {
   storeDir: string;
   dryRun?: boolean;
   /**
-   * Polled before each file. Returning true ends the pass as `stopped` (#1379:
-   * a dry run, which holds no runs, stops reading a worker that gets one).
+   * Polled before each file, and after a file read fails with ENOENT/ENOTDIR.
+   * Returning true ends the pass as `stopped` with the counts so far (#1379: a
+   * dry run, which holds no runs, stops reading a worker that gets one).
    */
   shouldStop?: () => boolean;
 }): Promise<PnpmRelinkResult> {
@@ -184,13 +185,25 @@ export async function relinkPnpmProject(opts: {
       result.stopped = true;
       break;
     }
+    let before: Stats;
+    let storeFile: string | null = null;
+    try {
+      before = await stat(file);
+      if (before.nlink <= 1) storeFile = await pnpmStoreFileForContent(file, opts.storeDir);
+    } catch (err) {
+      // A path removed under a stoppable pass by the run it yields to ends the
+      // pass as stopped, keeping the counts so far. Any other error propagates.
+      if (isAbsent(err) && opts.shouldStop?.()) {
+        result.stopped = true;
+        break;
+      }
+      throw err;
+    }
     result.scanned += 1;
-    const before = await stat(file);
-    if (before.nlink > 1) {
+    if (storeFile === null) {
       result.alreadyLinked += 1;
       continue;
     }
-    const storeFile = await pnpmStoreFileForContent(file, opts.storeDir);
     // One stat of the store file answers both "is it there" and "is it already
     // this file" (`before` is the file's own stat).
     const storeStat = await stat(storeFile).catch(() => null);

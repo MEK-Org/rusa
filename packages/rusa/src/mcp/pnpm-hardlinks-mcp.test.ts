@@ -310,51 +310,29 @@ describe("pnpm hardlinks MCP", () => {
     );
   });
 
-  it("holds the worker through its last rename and invariant check, past a caller timeout (#1379)", async () => {
-    const reads: Array<number | undefined> = [];
-    let callerGivesUp!: () => void;
-    const callerTimeout = new Promise<string>((resolve) => {
-      callerGivesUp = () => resolve("caller-timeout");
-    });
+  it("holds before its single idle check, through an idle worker's pass, and releases a running one (#1379)", async () => {
     let deps!: Awaited<ReturnType<typeof fixture>>;
-    // The caller gives up at the idle check, before any file is touched.
-    deps = await fixture(() => {
-      reads.push(deps.held.get("worker-1"));
-      callerGivesUp();
-      return [];
-    });
-    const files = await addCopiedFiles(deps, 20);
-    let linkedAtRelease: boolean[] = [];
-    deps.onRelease.current = () => {
-      linkedAtRelease = files.map((file) => statSync(file).nlink > 1);
-    };
-
-    const scan = runForceRelinkWorkers(deps, { dryRun: false });
-    const callerSaw = await Promise.race([scan.then(() => "settled"), callerTimeout]);
-    expect(callerSaw).toBe("caller-timeout");
-    expect(deps.held.get("worker-1")).toBe(1);
-
-    const summary = await scan;
-    expect(summary[0]?.projects[0]).toEqual(
-      expect.objectContaining({ relinked: 21, failed: 0, invariantProblems: 0 })
-    );
-    // A write pass reads liveness once, under the hold, and then relies on the
-    // hold alone; the hold outlived every rename and the invariant sample.
-    expect(reads).toEqual([1]);
-    expect(linkedAtRelease).toEqual(files.map(() => true));
-    expect(deps.held.get("worker-1")).toBe(0);
-  });
-
-  it("holds before the idle check and releases a worker it finds running (#1379)", async () => {
-    let deps!: Awaited<ReturnType<typeof fixture>>;
+    let running: string[] = ["worker-1"];
     const heldAtCheck: Array<number | undefined> = [];
     deps = await fixture(() => {
       heldAtCheck.push(deps.held.get("worker-1"));
-      return ["worker-1"];
+      return running;
     });
     expect(await runForceRelinkWorkers(deps, { dryRun: false })).toEqual([
       { workerId: "worker-1", skipped: "run in progress", projects: [] },
     ]);
+    expect(heldAtCheck).toEqual([1]);
+    expect(deps.held.get("worker-1")).toBe(0);
+
+    // Idle: a write pass reads liveness once, under the hold, then relies on
+    // the hold alone through every rename (the real-mesh boundary test in
+    // actor-mesh.test.ts covers the admission side).
+    running = [];
+    heldAtCheck.length = 0;
+    const summary = await runForceRelinkWorkers(deps, { dryRun: false });
+    expect(summary[0]?.projects[0]).toEqual(
+      expect.objectContaining({ relinked: 1, failed: 0, invariantProblems: 0 })
+    );
     expect(heldAtCheck).toEqual([1]);
     expect(deps.held.get("worker-1")).toBe(0);
   });
@@ -454,29 +432,45 @@ describe("pnpm hardlinks MCP", () => {
     ]);
   });
 
-  it("reports a file vanishing under a dry run as the interruption when the worker's run is underway (#1379)", async () => {
+  it("reports a file vanishing mid-project under a dry run as the interruption, with the counts so far (#1379)", async () => {
     let reads = 0;
     const deps = await fixture();
-    const file = join(
-      deps.projectDir,
-      "node_modules",
-      ".pnpm",
-      "left-pad@1.3.0",
-      "node_modules",
-      "left-pad",
-      "index.js"
-    );
-    // Reads 1-2 are the worker and project gates. Read 3, the file's gate, is
-    // still idle, but the worker's run removes the file before it is read
-    // (ENOENT); read 4, after the error, finds the run underway.
+    const files = [
+      join(
+        deps.projectDir,
+        "node_modules",
+        ".pnpm",
+        "left-pad@1.3.0",
+        "node_modules",
+        "left-pad",
+        "index.js"
+      ),
+      ...(await addCopiedFiles(deps, 1)),
+    ];
+    // Reads 1-2 are the worker and project gates, read 3 the first file's gate.
+    // Read 4, the second file's gate, is still idle, but the worker's run then
+    // removes the package files (ENOENT on the second file); read 5, after the
+    // error, finds the run underway.
     deps.hasRunUnderway = () => {
       reads += 1;
-      if (reads === 3) unlinkSync(file);
-      return reads >= 4;
+      if (reads === 4) for (const file of files) rmSync(file, { force: true });
+      return reads >= 5;
     };
 
     expect(await runForceRelinkWorkers(deps, { dryRun: true })).toEqual([
-      { workerId: "worker-1", skipped: "run started during maintenance", projects: [] },
+      {
+        workerId: "worker-1",
+        skipped: "run started during maintenance",
+        projects: [],
+        interruptedProject: {
+          projectDir: deps.projectDir,
+          scanned: 1,
+          relinked: 1,
+          alreadyLinked: 0,
+          missingStoreFile: 0,
+          failed: 0,
+        },
+      },
     ]);
   });
 
@@ -595,7 +589,23 @@ describe("pnpm hardlinks MCP", () => {
     await expect(runForceRelinkWorkers(deps, { dryRun: true })).resolves.toHaveLength(1);
   });
 
-  it("relinks only the named project, leaving a sibling project of the same worker untouched", async () => {
+  it("surfaces an unreadable workers dir or manifest instead of treating it as absent", async () => {
+    const deps = await fixture();
+    // Present but unreadable: a directory where the manifest file should be
+    // (EISDIR), and a file where the workers dir should be (ENOTDIR). Only a
+    // missing workers dir is an empty host.
+    const manifest = join(deps.projectDir, "node_modules", ".modules.yaml");
+    unlinkSync(manifest);
+    mkdirSync(manifest);
+    await expect(runForceRelinkWorkers(deps, { dryRun: true })).rejects.toThrow(/EISDIR/);
+
+    rmSync(deps.workersDir, { recursive: true, force: true });
+    await expect(runForceRelinkWorkers(deps, { dryRun: true })).resolves.toEqual([]);
+    writeFileSync(deps.workersDir, "not a directory");
+    await expect(runForceRelinkWorkers(deps, { dryRun: true })).rejects.toThrow(/ENOTDIR/);
+  });
+
+  it("limits a scan to one discovered project of one worker, leaving its sibling project and other workers untouched", async () => {
     const deps = await fixture();
     const siblingPackage = join(
       deps.workersDir,
@@ -615,44 +625,9 @@ describe("pnpm hardlinks MCP", () => {
     const siblingFile = join(siblingPackage, "index.js");
     writeFileSync(siblingFile, "module.exports = leftPad;\n");
     const siblingBefore = statSync(siblingFile);
-
-    const summary = await runForceRelinkWorkers(deps, {
-      dryRun: false,
-      workerId: "worker-1",
-      projectDir: deps.projectDir,
+    mkdirSync(join(deps.workersDir, "worker-2", "repo", "node_modules", ".pnpm"), {
+      recursive: true,
     });
-
-    expect(summary).toEqual([
-      {
-        workerId: "worker-1",
-        projects: [expect.objectContaining({ projectDir: deps.projectDir, relinked: 1 })],
-      },
-    ]);
-    const siblingAfter = statSync(siblingFile);
-    expect(siblingAfter.ino).toBe(siblingBefore.ino);
-    expect(siblingAfter.nlink).toBe(1);
-  });
-
-  it("surfaces an unreadable workers dir or manifest instead of treating it as absent", async () => {
-    const deps = await fixture();
-    // Present but unreadable: a directory where the manifest file should be
-    // (EISDIR), and a file where the workers dir should be (ENOTDIR). Only a
-    // missing workers dir is an empty host.
-    const manifest = join(deps.projectDir, "node_modules", ".modules.yaml");
-    unlinkSync(manifest);
-    mkdirSync(manifest);
-    await expect(runForceRelinkWorkers(deps, { dryRun: true })).rejects.toThrow(/EISDIR/);
-
-    rmSync(deps.workersDir, { recursive: true, force: true });
-    await expect(runForceRelinkWorkers(deps, { dryRun: true })).resolves.toEqual([]);
-    writeFileSync(deps.workersDir, "not a directory");
-    await expect(runForceRelinkWorkers(deps, { dryRun: true })).rejects.toThrow(/ENOTDIR/);
-  });
-
-  it("limits a scan to one discovered project of one worker", async () => {
-    const deps = await fixture();
-    const otherWorker = join(deps.workersDir, "worker-2", "repo", "node_modules", ".pnpm");
-    mkdirSync(otherWorker, { recursive: true });
     deps.actors.upsert({
       id: "worker-2",
       charter: "test",
@@ -661,25 +636,23 @@ describe("pnpm hardlinks MCP", () => {
       createdAt: "2026-06-30T00:00:00.000Z",
     });
 
-    const summary = await runForceRelinkWorkers(deps, {
-      dryRun: true,
-      workerId: "worker-1",
-      projectDir: deps.projectDir,
-    });
-    expect(summary).toEqual([
+    // A trailing separator still names the discovered project.
+    expect(
+      await runForceRelinkWorkers(deps, {
+        dryRun: false,
+        workerId: "worker-1",
+        projectDir: `${deps.projectDir}/`,
+      })
+    ).toEqual([
       {
         workerId: "worker-1",
         projects: [expect.objectContaining({ projectDir: deps.projectDir, relinked: 1 })],
       },
     ]);
-    // The same project with a trailing separator is still that project.
-    expect(
-      await runForceRelinkWorkers(deps, {
-        dryRun: true,
-        workerId: "worker-1",
-        projectDir: `${deps.projectDir}/`,
-      })
-    ).toEqual(summary);
+    const siblingAfter = statSync(siblingFile);
+    expect(siblingAfter.ino).toBe(siblingBefore.ino);
+    expect(siblingAfter.nlink).toBe(1);
+
     await expect(
       runForceRelinkWorkers(deps, { workerId: "worker-1", projectDir: deps.workersDir })
     ).rejects.toThrow(/no pnpm project/);

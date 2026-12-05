@@ -133,21 +133,20 @@ import {
 } from "./responsive-interruption.js";
 import { buildWorkerPrompt, describeActor } from "./worker-prompt.js";
 
-// A pass-through `rename`, so the #1379 relink-hold test can act while one
-// specific rename is in flight. With no hook set it is the real call.
+// A pass-through `rename`, so the #1379 relink-hold test can act while the
+// rename onto one specific file is in flight. With no hook set it is the real
+// call; the hook keys on the destination path, so other renames cannot shift it.
 const renameHook = vi.hoisted(() => ({
-  current: null as null | ((count: number) => Promise<void>),
+  current: null as null | ((to: string) => Promise<void>),
 }));
 vi.mock("node:fs/promises", async () => {
   // `importOriginal` yields an empty namespace for this builtin here; the same
   // functions are reachable as `node:fs`'s `promises`.
   const actual = (await vi.importActual<typeof import("node:fs")>("node:fs")).promises;
-  let renames = 0;
   const rename = async (...args: Parameters<typeof actual.rename>) => {
-    const count = ++renames;
     const pending = actual.rename(...args);
     // The caller's await stays pending until the hook settles too.
-    await Promise.all([pending, renameHook.current?.(count)]);
+    await Promise.all([pending, renameHook.current?.(String(args[1]))]);
   };
   return { ...actual, default: { ...actual, rename }, rename };
 });
@@ -18081,16 +18080,17 @@ describe("pnpm relink hold through the real mesh admission boundary (#1379)", ()
         files.push(file);
       }
 
-      // While the 2nd of 3 renames is in flight, work reaches the worker and
-      // the caller gives up. The rename stays pending for 10 debounce windows,
-      // long enough for the mesh to start a run if anything let it.
+      // While the rename onto one of the 3 files is in flight, work reaches
+      // the worker and the caller gives up. The rename stays pending for 10
+      // debounce windows, long enough for the mesh to start a run if anything
+      // let it.
       let runsAtRelease = -1;
       let callerGivesUp!: () => void;
       const callerTimeout = new Promise<string>((resolve) => {
         callerGivesUp = () => resolve("caller-timeout");
       });
-      renameHook.current = async (count) => {
-        if (count !== 2) return;
+      renameHook.current = async (to) => {
+        if (to !== files[1]) return;
         mesh.sendMessage(worker, "work arriving mid-rename", "root");
         callerGivesUp();
         await new Promise((resolve) => setTimeout(resolve, DEBOUNCE * 10));
