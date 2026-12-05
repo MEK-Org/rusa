@@ -1,16 +1,13 @@
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  linkSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-} from "node:fs";
+import { createReadStream } from "node:fs";
+import { link, mkdir, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { resolvePnpmStorePath } from "../providers/sandbox.js";
+
+// Everything here is asynchronous on purpose (#1379): a relink scan touches
+// every package file in every idle worker, and the server's event loop must
+// keep answering health checks and tool calls while it runs. Files are
+// processed one at a time, which also bounds the filesystem load a scan adds.
 
 export interface PnpmHardlinkProblem {
   file: string;
@@ -34,30 +31,40 @@ export interface PnpmRelinkResult {
   alreadyLinked: number;
   missingStoreFile: number;
   failed: number;
+  /** True when `shouldStop` ended the pass early; counts cover the files handled so far. */
+  stopped: boolean;
 }
 
-function sameFile(a: string, b: string): boolean {
+async function exists(path: string): Promise<boolean> {
   try {
-    const left = statSync(a);
-    const right = statSync(b);
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sameFile(a: string, b: string): Promise<boolean> {
+  try {
+    const [left, right] = await Promise.all([stat(a), stat(b)]);
     return left.dev === right.dev && left.ino === right.ino;
   } catch {
     return false;
   }
 }
 
-function sha512Hex(path: string): string {
-  const hash = createHash("sha512");
-  hash.update(readFileSync(path));
-  return hash.digest("hex");
-}
-
-export function pnpmStoreFileForContent(file: string, storeDir: string): string {
-  const hex = sha512Hex(file);
+function storeFileForDigest(hex: string, storeDir: string): string {
   return join(storeDir, "files", hex.slice(0, 2), hex.slice(2));
 }
 
-function collectPackageFiles(root: string, limit: number | null): string[] {
+/** The content-addressed store path for `file`'s current content. */
+export async function pnpmStoreFileForContent(file: string, storeDir: string): Promise<string> {
+  const hash = createHash("sha512");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return storeFileForDigest(hash.digest("hex"), storeDir);
+}
+
+async function collectPackageFiles(root: string, limit: number | null): Promise<string[]> {
   const out: string[] = [];
   const stack = [root];
 
@@ -65,7 +72,7 @@ function collectPackageFiles(root: string, limit: number | null): string[] {
     const dir = stack.pop();
     if (!dir) continue;
 
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
@@ -86,35 +93,39 @@ export function virtualStoreDir(projectDir: string): string {
   return join(projectDir, "node_modules", ".pnpm");
 }
 
-export function readPnpmStoreDirFromModulesYaml(projectDir: string): string | null {
-  const modulesYaml = join(projectDir, "node_modules", ".modules.yaml");
-  if (!existsSync(modulesYaml)) return null;
-  const match = /^storeDir:\s*(.+)\s*$/m.exec(readFileSync(modulesYaml, "utf8"));
+export async function readPnpmStoreDirFromModulesYaml(projectDir: string): Promise<string | null> {
+  let text: string;
+  try {
+    text = await readFile(join(projectDir, "node_modules", ".modules.yaml"), "utf8");
+  } catch {
+    return null;
+  }
+  const match = /^storeDir:\s*(.+)\s*$/m.exec(text);
   return match ? match[1].trim().replace(/^['"]|['"]$/g, "") : null;
 }
 
-export function checkPnpmHardlinks(opts: {
+export async function checkPnpmHardlinks(opts: {
   projectDir: string;
   storeDir: string;
   sampleLimit?: number;
-}): PnpmHardlinkCheckResult {
+}): Promise<PnpmHardlinkCheckResult> {
   const sampleLimit = opts.sampleLimit ?? 64;
-  const files = collectPackageFiles(virtualStoreDir(opts.projectDir), sampleLimit);
+  const files = await collectPackageFiles(virtualStoreDir(opts.projectDir), sampleLimit);
   const problems: PnpmHardlinkProblem[] = [];
 
   for (const file of files) {
-    const stat = statSync(file);
-    const storeFile = pnpmStoreFileForContent(file, opts.storeDir);
-    if (!existsSync(storeFile)) {
-      problems.push({ file, reason: "missing-store-file", links: stat.nlink });
+    const fileStat = await stat(file);
+    const storeFile = await pnpmStoreFileForContent(file, opts.storeDir);
+    if (!(await exists(storeFile))) {
+      problems.push({ file, reason: "missing-store-file", links: fileStat.nlink });
       continue;
     }
-    if (stat.nlink <= 1) {
-      problems.push({ file, reason: "not-linked", links: stat.nlink, storeFile });
+    if (fileStat.nlink <= 1) {
+      problems.push({ file, reason: "not-linked", links: fileStat.nlink, storeFile });
       continue;
     }
-    if (!sameFile(file, storeFile)) {
-      problems.push({ file, reason: "not-same-inode", links: stat.nlink, storeFile });
+    if (!(await sameFile(file, storeFile))) {
+      problems.push({ file, reason: "not-same-inode", links: fileStat.nlink, storeFile });
     }
   }
 
@@ -126,12 +137,18 @@ export function checkPnpmHardlinks(opts: {
   };
 }
 
-export function relinkPnpmProject(opts: {
+export async function relinkPnpmProject(opts: {
   projectDir: string;
   storeDir: string;
   dryRun?: boolean;
-}): PnpmRelinkResult {
-  const files = collectPackageFiles(virtualStoreDir(opts.projectDir), null);
+  /**
+   * Polled before each file is counted or changed. Returning true ends the pass
+   * without touching further files (#1379: a worker whose run starts while the
+   * scan is suspended must be left alone from then on).
+   */
+  shouldStop?: () => boolean;
+}): Promise<PnpmRelinkResult> {
+  const files = await collectPackageFiles(virtualStoreDir(opts.projectDir), null);
   const result: PnpmRelinkResult = {
     projectDir: opts.projectDir,
     storeDir: opts.storeDir,
@@ -140,22 +157,50 @@ export function relinkPnpmProject(opts: {
     alreadyLinked: 0,
     missingStoreFile: 0,
     failed: 0,
+    stopped: false,
   };
 
   for (const file of files) {
+    if (opts.shouldStop?.()) {
+      result.stopped = true;
+      break;
+    }
     result.scanned += 1;
-    const stat = statSync(file);
-    if (stat.nlink > 1) {
+    const before = await stat(file);
+    if (before.nlink > 1) {
       result.alreadyLinked += 1;
       continue;
     }
-    const storeFile = pnpmStoreFileForContent(file, opts.storeDir);
-    if (!existsSync(storeFile)) {
+    const storeFile = await pnpmStoreFileForContent(file, opts.storeDir);
+    if (!(await exists(storeFile))) {
       result.missingStoreFile += 1;
       continue;
     }
-    if (sameFile(file, storeFile)) {
+    if (await sameFile(file, storeFile)) {
       result.alreadyLinked += 1;
+      continue;
+    }
+    if (opts.shouldStop?.()) {
+      // Hashing yielded; the worker may have become active meanwhile.
+      result.scanned -= 1;
+      result.stopped = true;
+      break;
+    }
+    // The content was hashed across awaits. Replace the file only if it is
+    // still the same unlinked file with the same size and mtime, so a writer
+    // that changed it meanwhile never has its content swapped for the store's.
+    // This catches replacement (new inode) and resizing writes; a same-size
+    // in-place rewrite inside one filesystem timestamp tick is not visible to
+    // stat. Workers with runs are excluded, so nothing should be writing here.
+    const current = await stat(file).catch(() => null);
+    if (
+      current === null ||
+      current.ino !== before.ino ||
+      current.nlink !== before.nlink ||
+      current.size !== before.size ||
+      current.mtimeMs !== before.mtimeMs
+    ) {
+      result.failed += 1;
       continue;
     }
     if (opts.dryRun) {
@@ -165,38 +210,34 @@ export function relinkPnpmProject(opts: {
 
     const tmp = join(dirname(file), `.${basename(file)}.rusa-hardlink-${process.pid}`);
     try {
-      try {
-        unlinkSync(tmp);
-      } catch {
+      await unlink(tmp).catch(() => {
         /* absent */
-      }
-      linkSync(storeFile, tmp);
-      renameSync(tmp, file);
+      });
+      await link(storeFile, tmp);
+      await rename(tmp, file);
       result.relinked += 1;
     } catch {
       result.failed += 1;
-      try {
-        unlinkSync(tmp);
-      } catch {
+      await unlink(tmp).catch(() => {
         /* absent */
-      }
+      });
     }
   }
 
   return result;
 }
 
-export function resolvePnpmStoreDir(projectDir: string, storeDir?: string): string {
+export async function resolvePnpmStoreDir(projectDir: string, storeDir?: string): Promise<string> {
   return (
     storeDir ??
-    readPnpmStoreDirFromModulesYaml(projectDir) ??
+    (await readPnpmStoreDirFromModulesYaml(projectDir)) ??
     process.env.NPM_CONFIG_STORE_DIR ??
     process.env.npm_config_store_dir ??
     resolvePnpmStorePath()
   );
 }
 
-export function findPnpmProjects(root: string, maxDepth = 4): string[] {
+export async function findPnpmProjects(root: string, maxDepth = 4): Promise<string[]> {
   const projects: string[] = [];
   const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
 
@@ -204,12 +245,12 @@ export function findPnpmProjects(root: string, maxDepth = 4): string[] {
     const current = stack.pop();
     if (!current) continue;
     const pnpmDir = virtualStoreDir(current.dir);
-    if (existsSync(pnpmDir)) {
+    if (await exists(pnpmDir)) {
       projects.push(current.dir);
       continue;
     }
     if (current.depth >= maxDepth) continue;
-    for (const entry of readdirSync(current.dir, { withFileTypes: true })) {
+    for (const entry of await readdir(current.dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       if (entry.name === "node_modules" || entry.name === ".git") continue;
       stack.push({ dir: join(current.dir, entry.name), depth: current.depth + 1 });
@@ -219,6 +260,6 @@ export function findPnpmProjects(root: string, maxDepth = 4): string[] {
   return projects.sort();
 }
 
-export function ensurePnpmStoreDir(storeDir: string): void {
-  mkdirSync(join(storeDir, "files"), { recursive: true });
+export async function ensurePnpmStoreDir(storeDir: string): Promise<void> {
+  await mkdir(join(storeDir, "files"), { recursive: true });
 }
