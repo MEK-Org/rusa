@@ -180,47 +180,71 @@ export async function relinkPnpmProject(opts: {
       result.alreadyLinked += 1;
       continue;
     }
-    if (opts.shouldStop?.()) {
-      // Hashing yielded; the worker may have become active meanwhile.
+    // Everything below ran across awaits, so the worker may have started a run
+    // and a writer may have changed the file since it was hashed. Both are
+    // re-checked as the very last step before the change: in a dry run before
+    // counting, otherwise after the store link is staged at a temporary name
+    // and immediately before the single atomic rename that swaps it in.
+    const unsafeNow = async (): Promise<"stop" | "changed" | null> => {
+      if (opts.shouldStop?.()) return "stop";
+      // Replace the file only if it is still the same unlinked file with the
+      // same size and mtime, so a writer's content is never swapped for the
+      // store's. This catches replacement (new inode) and resizing writes; a
+      // same-size in-place rewrite inside one filesystem timestamp tick is not
+      // visible to stat. Workers with runs are excluded, so nothing should be
+      // writing here.
+      const current = await stat(file).catch(() => null);
+      if (
+        current === null ||
+        current.ino !== before.ino ||
+        current.nlink !== before.nlink ||
+        current.size !== before.size ||
+        current.mtimeMs !== before.mtimeMs
+      ) {
+        return "changed";
+      }
+      // The stat itself yielded; this synchronous read is the final word.
+      return opts.shouldStop?.() ? "stop" : null;
+    };
+    const stopBeforeChange = () => {
       result.scanned -= 1;
       result.stopped = true;
-      break;
-    }
-    // The content was hashed across awaits. Replace the file only if it is
-    // still the same unlinked file with the same size and mtime, so a writer
-    // that changed it meanwhile never has its content swapped for the store's.
-    // This catches replacement (new inode) and resizing writes; a same-size
-    // in-place rewrite inside one filesystem timestamp tick is not visible to
-    // stat. Workers with runs are excluded, so nothing should be writing here.
-    const current = await stat(file).catch(() => null);
-    if (
-      current === null ||
-      current.ino !== before.ino ||
-      current.nlink !== before.nlink ||
-      current.size !== before.size ||
-      current.mtimeMs !== before.mtimeMs
-    ) {
-      result.failed += 1;
-      continue;
-    }
+    };
+
     if (opts.dryRun) {
-      result.relinked += 1;
+      const unsafe = await unsafeNow();
+      if (unsafe === "stop") {
+        stopBeforeChange();
+        break;
+      }
+      if (unsafe === "changed") result.failed += 1;
+      else result.relinked += 1;
       continue;
     }
 
     const tmp = join(dirname(file), `.${basename(file)}.rusa-hardlink-${process.pid}`);
-    try {
-      await unlink(tmp).catch(() => {
+    const dropTmp = () =>
+      unlink(tmp).catch(() => {
         /* absent */
       });
+    try {
+      await dropTmp();
       await link(storeFile, tmp);
+      const unsafe = await unsafeNow();
+      if (unsafe !== null) {
+        await dropTmp();
+        if (unsafe === "stop") {
+          stopBeforeChange();
+          break;
+        }
+        result.failed += 1;
+        continue;
+      }
       await rename(tmp, file);
       result.relinked += 1;
     } catch {
       result.failed += 1;
-      await unlink(tmp).catch(() => {
-        /* absent */
-      });
+      await dropTmp();
     }
   }
 

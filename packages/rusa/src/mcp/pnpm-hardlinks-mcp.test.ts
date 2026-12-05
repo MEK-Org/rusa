@@ -2,6 +2,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -372,6 +373,46 @@ describe("pnpm hardlinks MCP", () => {
       "module.exports = changedByAnotherWriter;\n"
     );
     expect(statSync(join(projectDir, file)).nlink).toBe(1);
+  });
+
+  // Liveness reads per file: worker gate (1), project gate (2), before the file
+  // (3), then the final check, which runs after the store link is staged at a
+  // temporary name: before the last stat (4) and again after it, immediately
+  // before the rename (5). A run that starts during any awaited step leaves the
+  // file untouched.
+  it.each([
+    { startsAtRead: 4, during: "hashing and staging the store link" },
+    { startsAtRead: 5, during: "the final stat, just before the rename" },
+  ])("leaves the file untouched when a run starts during $during (#1379)", async ({
+    startsAtRead,
+  }) => {
+    const file = join(
+      "node_modules",
+      ".pnpm",
+      "left-pad@1.3.0",
+      "node_modules",
+      "left-pad",
+      "index.js"
+    );
+    let reads = 0;
+    const deps = await fixture(() => (++reads >= startsAtRead ? ["worker-1"] : []));
+    const path = join(deps.projectDir, file);
+    const inode = statSync(path).ino;
+
+    const summary = await runForceRelinkWorkers(deps, { dryRun: false });
+
+    expect(summary).toEqual([
+      {
+        workerId: "worker-1",
+        skipped: "run started during maintenance",
+        projects: [],
+        interruptedProject: expect.objectContaining({ scanned: 0, relinked: 0, failed: 0 }),
+      },
+    ]);
+    expect(statSync(path).ino).toBe(inode);
+    expect(statSync(path).nlink).toBe(1);
+    expect(readFileSync(path, "utf8")).toBe("module.exports = leftPad;\n");
+    expect(readdirSync(dirname(path)).filter((name) => name.includes("rusa-hardlink"))).toEqual([]);
   });
 
   it("refuses a second scan while one is running (#1379)", async () => {
