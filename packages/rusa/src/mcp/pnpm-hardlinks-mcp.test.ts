@@ -437,18 +437,59 @@ describe("pnpm hardlinks MCP", () => {
     ]);
   });
 
-  it("reports a dry run's read error as the interruption when the worker's run caused it (#1379)", async () => {
+  it("a dry run does not report a project complete when a run starts during its last sampled file (#1379)", async () => {
+    // One file: reads 1-3 are the worker gate, project gate and the file, read
+    // 4 is the only sampled file's gate, and read 5, after that sample's
+    // awaited reads, finds the run.
     let reads = 0;
-    const racing = await fixture(() => (++reads >= 3 ? ["worker-1"] : []));
-    const racingManifest = join(racing.projectDir, "node_modules", ".modules.yaml");
-    unlinkSync(racingManifest);
-    mkdirSync(racingManifest);
-    // Reads 1-2 are the worker and project gates; the manifest read then fails
-    // and read 3, after the error, finds the run underway. (With the worker
-    // idle the same error surfaces; see the unreadable-manifest test.)
-    expect(await runForceRelinkWorkers(racing, { dryRun: true })).toEqual([
+    const deps = await fixture(() => (++reads >= 5 ? ["worker-1"] : []));
+
+    expect(await runForceRelinkWorkers(deps, { dryRun: true })).toEqual([
+      {
+        workerId: "worker-1",
+        skipped: "run started during maintenance",
+        projects: [],
+        interruptedProject: expect.objectContaining({ scanned: 1, relinked: 1, failed: 0 }),
+      },
+    ]);
+  });
+
+  it("reports a file vanishing under a dry run as the interruption when the worker's run is underway (#1379)", async () => {
+    let reads = 0;
+    const deps = await fixture();
+    const file = join(
+      deps.projectDir,
+      "node_modules",
+      ".pnpm",
+      "left-pad@1.3.0",
+      "node_modules",
+      "left-pad",
+      "index.js"
+    );
+    // Reads 1-2 are the worker and project gates. Read 3, the file's gate, is
+    // still idle, but the worker's run removes the file before it is read
+    // (ENOENT); read 4, after the error, finds the run underway.
+    deps.hasRunUnderway = () => {
+      reads += 1;
+      if (reads === 3) unlinkSync(file);
+      return reads >= 4;
+    };
+
+    expect(await runForceRelinkWorkers(deps, { dryRun: true })).toEqual([
       { workerId: "worker-1", skipped: "run started during maintenance", projects: [] },
     ]);
+  });
+
+  it("still surfaces a dry run's unrelated read error while the worker has a run (#1379)", async () => {
+    // A directory where the manifest should be (EISDIR) is malformed whether or
+    // not a run is underway, so concurrent liveness must not hide it.
+    let reads = 0;
+    const deps = await fixture(() => (++reads >= 3 ? ["worker-1"] : []));
+    const manifest = join(deps.projectDir, "node_modules", ".modules.yaml");
+    unlinkSync(manifest);
+    mkdirSync(manifest);
+
+    await expect(runForceRelinkWorkers(deps, { dryRun: true })).rejects.toThrow(/EISDIR/);
   });
 
   it("leaves a file alone when it changes between hashing and relinking (#1379)", async () => {
@@ -498,6 +539,43 @@ describe("pnpm hardlinks MCP", () => {
 
     expect(summary.map((worker) => worker.workerId)).toEqual(["worker-1"]);
     expect(heldAtRelease).toEqual([["worker-1", undefined]]);
+    expect(deps.held.get("worker-1")).toBe(0);
+    expect(deps.held.has("worker-2")).toBe(false);
+  });
+
+  it("an MCP cancellation from the client reaches the handler, which starts no further worker (#1379)", async () => {
+    const deps = await fixture();
+    mkdirSync(join(deps.workersDir, "worker-2"), { recursive: true });
+    deps.actors.upsert({
+      id: "worker-2",
+      charter: "test",
+      parentId: "root",
+      status: "active",
+      createdAt: "2026-06-30T00:00:00.000Z",
+    });
+    const client = await connect(createPnpmHardlinksMcpServer(deps, "root"));
+    const caller = new AbortController();
+    // The client gives up during worker-1's pass. The SDK client sends
+    // notifications/cancelled for the request (an abort and its own request
+    // timeout share that path), and the server aborts the handler's signal.
+    const liveness = deps.hasRunUnderway;
+    deps.hasRunUnderway = (workerId) => {
+      if (workerId === "worker-1") caller.abort();
+      return liveness(workerId);
+    };
+
+    await expect(
+      client.callTool({ name: "force_relink_workers", arguments: { dry_run: false } }, undefined, {
+        signal: caller.signal,
+      })
+    ).rejects.toThrow();
+    // Wait for the server-side scan to settle (the single-flight guard frees).
+    await vi.waitFor(async () => {
+      await expect(runForceRelinkWorkers(deps, { workerId: "none" })).rejects.toThrow(
+        /no worker directory/
+      );
+    });
+
     expect(deps.held.get("worker-1")).toBe(0);
     expect(deps.held.has("worker-2")).toBe(false);
   });

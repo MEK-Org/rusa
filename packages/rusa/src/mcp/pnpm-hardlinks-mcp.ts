@@ -6,6 +6,7 @@ import {
   checkPnpmHardlinks,
   ensurePnpmStoreDir,
   findPnpmProjects,
+  isAbsent,
   relinkPnpmProject,
   resolvePnpmStoreDir,
 } from "../pnpm/hardlinks.js";
@@ -266,9 +267,10 @@ async function relinkWorker(
 
 /**
  * Dry run: read-only (it does not create a missing store) and unheld. It reads
- * liveness before each project, file and sampled file, and stops at the first
- * sign of a run; a read error while the worker has a run is that run changing
- * the tree, so it is reported as the interruption too.
+ * liveness before each project, file and sampled file, and once more before a
+ * project counts as complete, and stops at the first sign of a run. A path that
+ * vanished (ENOENT/ENOTDIR) while the worker has a run is that run changing the
+ * tree, so it is reported as the interruption too; any other error propagates.
  */
 async function dryRunWorker(
   deps: PnpmHardlinksToolDeps,
@@ -304,7 +306,8 @@ async function dryRunWorker(
         sampleLimit: 64,
         shouldStop,
       });
-      if (invariant.stopped) return interrupted();
+      // The last sample's reads may overlap a run that started after its gate.
+      if (invariant.stopped || shouldStop()) return interrupted();
       summary.projects.push({
         ...current,
         invariantProblems: invariantProblemCount(invariant.problems),
@@ -312,7 +315,7 @@ async function dryRunWorker(
       current = undefined;
     }
   } catch (err) {
-    if (shouldStop()) return interrupted();
+    if (isAbsent(err) && shouldStop()) return interrupted();
     throw err;
   }
   return summary;
@@ -329,7 +332,7 @@ export function createPnpmHardlinksMcpServer(
     {
       title: "Relink idle worker pnpm package files",
       description:
-        "Host maintenance (requires the 'pnpm-hardlinks' capability): host-side relink of idle worker node_modules package files to the shared pnpm store. Defaults to dry-run. Skips workers with a run queued or in progress. A dry run only reads (it creates no store) and holds no runs: if a worker gets a run, the scan stops reading that worker and reports the project as interrupted. A write pass holds the worker's new runs until its pass finishes, through the last rename and invariant sample, even after the caller times out; work that arrives meanwhile runs afterwards. Workers are scanned one at a time, each released before the next; a cancelled call starts no further worker. Scope: every call lists the workers dir and stats each entry. worker_id limits project discovery to that worker, and project_dir limits hashing, relinking and invariant sampling to that one project. One scan runs at a time; a call made while one is running is refused. Counts are files, not bytes reclaimed.",
+        "Host maintenance (requires the 'pnpm-hardlinks' capability): host-side relink of idle worker node_modules package files to the shared pnpm store. Defaults to dry-run. Skips workers with a run queued or in progress. A dry run only reads (it creates no store) and holds no runs: if a worker gets a run, the scan stops reading that worker and reports the project as interrupted. A write pass holds the worker's new runs until its pass finishes, through the last rename and invariant sample, even after the caller times out; work that arrives meanwhile runs afterwards. Workers are scanned one at a time, each released before the next. An MCP cancellation (notifications/cancelled, which the SDK client also sends when its request times out) takes effect between workers: the worker in progress finishes its pass, dry or write, and no further worker starts. A caller that stops waiting without sending a cancellation does not stop the scan. Scope: every call lists the workers dir and stats each entry. worker_id limits project discovery to that worker, and project_dir limits hashing, relinking and invariant sampling to that one project. One scan runs at a time; a call made while one is running is refused. Counts are files, not bytes reclaimed.",
       inputSchema: {
         dry_run: z
           .boolean()
