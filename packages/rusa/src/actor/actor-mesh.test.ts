@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import Database from "better-sqlite3";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
 import { assembleConfiguredPortableInjection } from "../commands/start.js";
 import {
   type GrantWriteRepos,
@@ -131,6 +132,25 @@ import {
   ShadowResponsiveInterruptionClassifier,
 } from "./responsive-interruption.js";
 import { buildWorkerPrompt, describeActor } from "./worker-prompt.js";
+
+// A pass-through `rename`, so the #1379 relink-hold test can act while one
+// specific rename is in flight. With no hook set it is the real call.
+const renameHook = vi.hoisted(() => ({
+  current: null as null | ((count: number) => Promise<void>),
+}));
+vi.mock("node:fs/promises", async () => {
+  // `importOriginal` yields an empty namespace for this builtin here; the same
+  // functions are reachable as `node:fs`'s `promises`.
+  const actual = (await vi.importActual<typeof import("node:fs")>("node:fs")).promises;
+  let renames = 0;
+  const rename = async (...args: Parameters<typeof actual.rename>) => {
+    const count = ++renames;
+    const pending = actual.rename(...args);
+    // The caller's await stays pending until the hook settles too.
+    await Promise.all([pending, renameHook.current?.(count)]);
+  };
+  return { ...actual, default: { ...actual, rename }, rename };
+});
 
 const DEBOUNCE = 10;
 
@@ -1059,6 +1079,76 @@ describe("ActorMesh", () => {
     expect(mesh.runningThreadIds()).toEqual(new Set([worker]));
     d.releaseAll();
     await tick();
+  });
+
+  it("hasRunUnderway counts a run whose final admission passed just before a hold (#1379)", async () => {
+    let ctx!: ActorFactoryContext;
+    let running = false;
+    const mesh = new ActorMesh({
+      actors: new InMemoryActorRepository(),
+      idgen: () => "worker",
+      createActor: (factoryContext) => {
+        ctx = factoryContext;
+        return {
+          id: factoryContext.record.id,
+          requestRun: () => {},
+          markUnkillable: () => {},
+          close: () => {},
+          preemptForResponsive: () => ({ preempted: false }),
+          get isRunning() {
+            return running;
+          },
+        };
+      },
+    });
+    const id = mesh.spawn({
+      charter: "worker",
+      parentId: "root",
+      modelConfig: { provider: "codex", model: "gpt-5.6-sol" },
+    });
+    expect(mesh.hasRunUnderway(id)).toBe(false);
+
+    // Final admission passes; the actor has not yet flipped to running. That is
+    // the window a maintenance hold taken now must still see.
+    expect(await ctx.admitRun?.({ responsive: false, mode: "ordinary" })).toBe(true);
+    const release = mesh.holdRuns(id);
+    expect(mesh.hasRunUnderway(id)).toBe(true);
+    // Every admission after the hold is refused.
+    expect(await ctx.admitRun?.({ responsive: true, mode: "ordinary" })).toBe(false);
+
+    // The admitted run starts and publishes; it stays underway while running.
+    running = true;
+    ctx.onRuntimeStateChanged("running");
+    expect(mesh.hasRunUnderway(id)).toBe(true);
+    running = false;
+    ctx.onRuntimeStateChanged("idle");
+    expect(mesh.hasRunUnderway(id)).toBe(false);
+    release();
+  });
+
+  it("holdRuns release wakes nothing when the hold refused no admission (#1379)", async () => {
+    let halted = true;
+    const { mesh, fake, tick } = setup({ isHalted: () => halted });
+    const id = mesh.spawn({ charter: "do work", parentId: "root" });
+    // Work left unhandled by another gate (here a halt), on an idle actor.
+    mesh.sendMessage(id, "begin", "root");
+    await tick();
+    halted = false;
+    expect(fake(id).calls).toHaveLength(0);
+
+    // A hold that nothing tried to cross releases without dispatching that work.
+    mesh.holdRuns(id)();
+    await tick();
+    expect(fake(id).calls).toHaveLength(0);
+
+    // A hold that refused an admission does dispatch on release.
+    const release = mesh.holdRuns(id);
+    mesh.sendMessage(id, "more", "root");
+    await tick();
+    expect(fake(id).calls).toHaveLength(0);
+    release();
+    await tick();
+    expect(fake(id).calls).toHaveLength(1);
   });
 
   describe("maintenance shutdown composed through the tool entrypoint (#1225)", () => {
@@ -17950,7 +18040,7 @@ describe("obligation manage policy at the write (#1289)", () => {
 });
 
 describe("pnpm relink hold through the real mesh admission boundary (#1379)", () => {
-  it("starts no run for a worker that gets work mid-scan until the scan, outliving its caller, has finished", async () => {
+  it("starts no run for a worker that gets work while a rename is in flight until the pass, outliving its caller, ends", async () => {
     const root = mkdtempSync(join(tmpdir(), "rusa-relink-hold-"));
     try {
       let released = false;
@@ -17982,7 +18072,7 @@ describe("pnpm relink hold through the real mesh admission boundary (#1379)", ()
       const storeDir = join(root, "store", "v10");
       mkdirSync(packageDir, { recursive: true });
       writeFileSync(join(projectDir, "node_modules", ".modules.yaml"), `storeDir: ${storeDir}\n`);
-      for (let i = 0; i < 40; i++) {
+      for (let i = 0; i < 3; i++) {
         const file = join(packageDir, `f${i}.js`);
         writeFileSync(file, `module.exports = ${i};\n`);
         const storeFile = await pnpmStoreFileForContent(file, storeDir);
@@ -17991,28 +18081,31 @@ describe("pnpm relink hold through the real mesh admission boundary (#1379)", ()
         files.push(file);
       }
 
-      // Wired as start.ts wires the tool; the read hook only delivers work to
-      // the worker once the scan is under way and records what had started.
-      let reads = 0;
-      const runsAtRead: number[] = [];
+      // While the 2nd of 3 renames is in flight, work reaches the worker and
+      // the caller gives up. The rename stays pending for 10 debounce windows,
+      // long enough for the mesh to start a run if anything let it.
+      let runsAtRelease = -1;
       let callerGivesUp!: () => void;
       const callerTimeout = new Promise<string>((resolve) => {
         callerGivesUp = () => resolve("caller-timeout");
       });
+      renameHook.current = async (count) => {
+        if (count !== 2) return;
+        mesh.sendMessage(worker, "work arriving mid-rename", "root");
+        callerGivesUp();
+        await new Promise((resolve) => setTimeout(resolve, DEBOUNCE * 10));
+      };
+      // Wired as start.ts wires the tool.
       const deps: PnpmHardlinksToolDeps = {
         hasCapability: () => true,
         workersDir,
         actors: registry,
-        runningThreadIds: () => {
-          if (++reads === 3) mesh.sendMessage(worker, "work arriving mid-scan", "root");
-          if (reads === 5) callerGivesUp();
-          runsAtRead.push(runStarts.length);
-          return mesh.activeRunThreadIds();
-        },
+        hasRunUnderway: (workerId) => mesh.hasRunUnderway(workerId),
         holdRuns: (workerId) => {
           const release = mesh.holdRuns(workerId);
           return () => {
             linkedAtRelease = allLinked();
+            runsAtRelease = runStarts.length;
             released = true;
             release();
           };
@@ -18025,16 +18118,17 @@ describe("pnpm relink hold through the real mesh admission boundary (#1379)", ()
 
       const summary = await scan;
       expect(summary[0]?.projects[0]).toEqual(
-        expect.objectContaining({ relinked: 40, failed: 0, invariantProblems: 0 })
+        expect.objectContaining({ relinked: 3, failed: 0, invariantProblems: 0 })
       );
-      expect(reads).toBeGreaterThan(40);
-      expect(runsAtRead.every((count) => count === 0)).toBe(true);
+      // No run started at any point of the pass, the in-flight rename included.
+      expect(runsAtRelease).toBe(0);
       expect(linkedAtRelease).toBe(true);
 
-      // The release dispatches the work that waited; it runs on the relinked tree.
+      // The release dispatches the work that waited, once, on the relinked tree.
       await vi.waitFor(() => expect(runStarts).toHaveLength(1));
-      expect(runStarts[0]).toEqual({ released: true, linked: true });
+      expect(runStarts).toEqual([{ released: true, linked: true }]);
     } finally {
+      renameHook.current = null;
       rmSync(root, { recursive: true, force: true });
     }
   });

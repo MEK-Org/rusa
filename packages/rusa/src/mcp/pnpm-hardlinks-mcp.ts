@@ -1,5 +1,5 @@
 import { readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
@@ -23,12 +23,16 @@ export interface PnpmHardlinksToolDeps {
   hasCapability: (actorId: string, capability: string) => boolean;
   workersDir: string;
   actors: ActorRepository;
-  runningThreadIds: () => Iterable<string>;
+  /**
+   * Whether the worker has a run queued, running, or past its final admission
+   * (ActorMesh.hasRunUnderway). Synchronous.
+   */
+  hasRunUnderway: (workerId: string) => boolean;
   /**
    * Keep a worker from starting runs until the returned release is called
-   * (ActorMesh.holdRuns). The scan holds each worker for its whole pass, so it
-   * stays idle through the last rename and the invariant check, even when the
-   * MCP caller has already timed out.
+   * (ActorMesh.holdRuns). A write pass holds each worker for its whole pass, so
+   * it stays idle through the last rename and the invariant check, even when
+   * the MCP caller has already timed out.
    */
   holdRuns: (workerId: string) => () => void;
 }
@@ -37,9 +41,10 @@ export interface WorkerRelinkSummary {
   workerId: string;
   skipped?: string;
   /**
-   * Counts for the project that was mid-pass when the worker's run started
-   * (#1379). Its invariant was deliberately not sampled: the worker is no
-   * longer idle, so the scan stops touching it.
+   * Dry run only: counts for the project that was mid-pass when the worker got
+   * a run (#1379). A dry run does not hold the worker, so it yields to arriving
+   * work and stops reading its tree; this project's invariant sample is
+   * unchecked.
    */
   interruptedProject?: {
     projectDir: string;
@@ -69,14 +74,6 @@ export class PnpmRelinkInvariantError extends Error {
           .map(
             (project) =>
               `${worker.workerId}:${project.projectDir} failed=${project.failed} missingStore=${project.missingStoreFile} invariantProblems=${project.invariantProblems}`
-          )
-          .concat(
-            worker.interruptedProject && worker.interruptedProject.failed > 0
-              ? [
-                  // Its invariant was never sampled, so say so instead of "0".
-                  `${worker.workerId}:${worker.interruptedProject.projectDir} failed=${worker.interruptedProject.failed} missingStore=${worker.interruptedProject.missingStoreFile} invariant=unchecked (interrupted)`,
-                ]
-              : []
           )
       )
       .slice(0, 10)
@@ -126,6 +123,12 @@ export interface ForceRelinkOptions {
    * reports it), so no caller-chosen path outside the workers tree is touched.
    */
   projectDir?: string;
+  /**
+   * The caller's cancellation. Checked between workers only: a worker already
+   * in its pass finishes it, but no further worker is started once the caller
+   * has gone.
+   */
+  signal?: AbortSignal;
 }
 
 // One scan per process. Before #1379 a scan held the event loop, so scans could
@@ -160,10 +163,6 @@ async function scanWorkers(
       .filter((record) => record.status === "active")
       .map((record) => record.id)
   );
-  // Read live, not once. Each worker is held for its pass (below), so a run
-  // cannot start mid-scan; these re-checks before each project and file are a
-  // backstop that stops touching the worker if one somehow does.
-  const isRunning = (workerId: string) => new Set(deps.runningThreadIds()).has(workerId);
   const summaries: WorkerRelinkSummary[] = [];
 
   let ids = await workerIds(deps.workersDir);
@@ -175,32 +174,41 @@ async function scanWorkers(
   }
 
   for (const workerId of ids) {
+    if (opts?.signal?.aborted) break;
     if (!activeIds.has(workerId) && opts?.includeOrphans !== true) {
       summaries.push({ workerId, skipped: "not active in registry", projects: [] });
       continue;
     }
-    // Hold first, then look: once held, no new run can be admitted, and a run
-    // admitted just before the hold sets its running flag within the current
-    // microtask queue, so one macrotask later the idle check is conclusive.
+    if (dryRun) {
+      // A dry run changes nothing, so it takes no hold: arriving work runs at
+      // once, and the scan stops reading that worker's tree.
+      summaries.push(
+        deps.hasRunUnderway(workerId)
+          ? { workerId, skipped: "run in progress", projects: [] }
+          : await dryRunWorker(deps, workerId, opts?.projectDir)
+      );
+      continue;
+    }
+    // Hold first, then look. Once held, every later admission is refused, and
+    // hasRunUnderway counts a run admitted just before the hold, so an idle
+    // answer here means the worker stays idle until release.
     const release = deps.holdRuns(workerId);
     try {
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      if (isRunning(workerId)) {
-        summaries.push({ workerId, skipped: "run in progress", projects: [] });
-        continue;
-      }
-      summaries.push(await scanWorker(deps, workerId, dryRun, opts?.projectDir, isRunning));
+      summaries.push(
+        deps.hasRunUnderway(workerId)
+          ? { workerId, skipped: "run in progress", projects: [] }
+          : await relinkWorker(deps, workerId, opts?.projectDir)
+      );
     } finally {
+      // Released before the next worker is taken.
       release();
     }
   }
 
   if (
     !dryRun &&
-    summaries.some(
-      (worker) =>
-        (worker.interruptedProject?.failed ?? 0) > 0 ||
-        worker.projects.some((project) => project.failed > 0 || project.invariantProblems > 0)
+    summaries.some((worker) =>
+      worker.projects.some((project) => project.failed > 0 || project.invariantProblems > 0)
     )
   ) {
     throw new PnpmRelinkInvariantError(summaries);
@@ -209,48 +217,39 @@ async function scanWorkers(
   return summaries;
 }
 
-async function scanWorker(
+async function selectProjects(
   deps: PnpmHardlinksToolDeps,
   workerId: string,
-  dryRun: boolean,
-  onlyProjectDir: string | undefined,
-  isRunning: (workerId: string) => boolean
-): Promise<WorkerRelinkSummary> {
-  const workerDir = join(deps.workersDir, workerId);
-  let projectDirs = await findPnpmProjects(workerDir);
-  if (onlyProjectDir !== undefined) {
-    if (!projectDirs.includes(onlyProjectDir)) {
-      throw new Error(`no pnpm project '${onlyProjectDir}' found under worker '${workerId}'`);
-    }
-    projectDirs = [onlyProjectDir];
+  onlyProjectDir: string | undefined
+): Promise<string[]> {
+  const projectDirs = await findPnpmProjects(join(deps.workersDir, workerId));
+  if (onlyProjectDir === undefined) return projectDirs;
+  const wanted = resolve(onlyProjectDir);
+  const match = projectDirs.find((dir) => resolve(dir) === wanted);
+  if (match === undefined) {
+    throw new Error(`no pnpm project '${onlyProjectDir}' found under worker '${workerId}'`);
   }
+  return [match];
+}
 
+function invariantProblemCount(problems: Array<{ reason: string }>): number {
+  // Missing-store files (content not in the shared CAS, so not linkable) are
+  // benign, not failures: a clean reclaim must return success. Only real
+  // problems (not-linked after relink, not-same-inode) count.
+  return problems.filter((problem) => problem.reason !== "missing-store-file").length;
+}
+
+/** Write pass. The caller holds the worker's runs for the whole call. */
+async function relinkWorker(
+  deps: PnpmHardlinksToolDeps,
+  workerId: string,
+  onlyProjectDir: string | undefined
+): Promise<WorkerRelinkSummary> {
   const summary: WorkerRelinkSummary = { workerId, projects: [] };
-  for (const projectDir of projectDirs) {
-    if (isRunning(workerId)) {
-      summary.skipped = "run started during maintenance";
-      break;
-    }
+  for (const projectDir of await selectProjects(deps, workerId, onlyProjectDir)) {
     const storeDir = await resolvePnpmStoreDir(projectDir);
     await ensurePnpmStoreDir(storeDir);
-    const relink = await relinkPnpmProject({
-      projectDir,
-      storeDir,
-      dryRun,
-      shouldStop: () => isRunning(workerId),
-    });
-    if (relink.stopped || isRunning(workerId)) {
-      summary.skipped = "run started during maintenance";
-      summary.interruptedProject = {
-        projectDir,
-        scanned: relink.scanned,
-        relinked: relink.relinked,
-        alreadyLinked: relink.alreadyLinked,
-        missingStoreFile: relink.missingStoreFile,
-        failed: relink.failed,
-      };
-      break;
-    }
+    const relink = await relinkPnpmProject({ projectDir, storeDir, dryRun: false });
     const invariant = await checkPnpmHardlinks({ projectDir, storeDir, sampleLimit: 64 });
     summary.projects.push({
       projectDir,
@@ -259,11 +258,62 @@ async function scanWorker(
       alreadyLinked: relink.alreadyLinked,
       missingStoreFile: relink.missingStoreFile,
       failed: relink.failed,
-      // ISSUE_NUM: missing-store files (content not in the shared CAS → unlinkable) are benign,
-      // not failures — exclude them from the convergence signal so a clean reclaim returns
-      // success. Only real problems (not-linked after relink / not-same-inode) count here.
-      invariantProblems: invariant.problems.filter((p) => p.reason !== "missing-store-file").length,
+      invariantProblems: invariantProblemCount(invariant.problems),
     });
+  }
+  return summary;
+}
+
+/**
+ * Dry run: read-only (it does not create a missing store) and unheld. It reads
+ * liveness before each project, file and sampled file, and stops at the first
+ * sign of a run; a read error while the worker has a run is that run changing
+ * the tree, so it is reported as the interruption too.
+ */
+async function dryRunWorker(
+  deps: PnpmHardlinksToolDeps,
+  workerId: string,
+  onlyProjectDir: string | undefined
+): Promise<WorkerRelinkSummary> {
+  const summary: WorkerRelinkSummary = { workerId, projects: [] };
+  const shouldStop = () => deps.hasRunUnderway(workerId);
+  let current: WorkerRelinkSummary["interruptedProject"];
+  const interrupted = (): WorkerRelinkSummary => {
+    summary.skipped = "run started during maintenance";
+    if (current) summary.interruptedProject = current;
+    return summary;
+  };
+
+  try {
+    for (const projectDir of await selectProjects(deps, workerId, onlyProjectDir)) {
+      if (shouldStop()) return interrupted();
+      const storeDir = await resolvePnpmStoreDir(projectDir);
+      const relink = await relinkPnpmProject({ projectDir, storeDir, dryRun: true, shouldStop });
+      current = {
+        projectDir,
+        scanned: relink.scanned,
+        relinked: relink.relinked,
+        alreadyLinked: relink.alreadyLinked,
+        missingStoreFile: relink.missingStoreFile,
+        failed: relink.failed,
+      };
+      if (relink.stopped) return interrupted();
+      const invariant = await checkPnpmHardlinks({
+        projectDir,
+        storeDir,
+        sampleLimit: 64,
+        shouldStop,
+      });
+      if (invariant.stopped) return interrupted();
+      summary.projects.push({
+        ...current,
+        invariantProblems: invariantProblemCount(invariant.problems),
+      });
+      current = undefined;
+    }
+  } catch (err) {
+    if (shouldStop()) return interrupted();
+    throw err;
   }
   return summary;
 }
@@ -279,7 +329,7 @@ export function createPnpmHardlinksMcpServer(
     {
       title: "Relink idle worker pnpm package files",
       description:
-        "Host maintenance (requires the 'pnpm-hardlinks' capability): host-side relink of idle worker node_modules package files to the shared pnpm store. Skips workers with active runs and holds each scanned worker's new runs until its pass finishes (work that arrives meanwhile runs afterwards); defaults to dry-run. One scan runs at a time; a call made while one is running is refused. Counts are files, not bytes reclaimed.",
+        "Host maintenance (requires the 'pnpm-hardlinks' capability): host-side relink of idle worker node_modules package files to the shared pnpm store. Defaults to dry-run. Skips workers with a run queued or in progress. A dry run only reads (it creates no store) and holds no runs: if a worker gets a run, the scan stops reading that worker and reports the project as interrupted. A write pass holds the worker's new runs until its pass finishes, through the last rename and invariant sample, even after the caller times out; work that arrives meanwhile runs afterwards. Workers are scanned one at a time, each released before the next; a cancelled call starts no further worker. Scope: every call lists the workers dir and stats each entry. worker_id limits project discovery to that worker, and project_dir limits hashing, relinking and invariant sampling to that one project. One scan runs at a time; a call made while one is running is refused. Counts are files, not bytes reclaimed.",
       inputSchema: {
         dry_run: z
           .boolean()
@@ -298,7 +348,7 @@ export function createPnpmHardlinksMcpServer(
           ),
       },
     },
-    async ({ dry_run, include_orphans, worker_id, project_dir }) => {
+    async ({ dry_run, include_orphans, worker_id, project_dir }, extra) => {
       try {
         if (!deps.hasCapability(selfId, PNPM_HARDLINKS_MCP_NAME)) {
           return toolError(
@@ -311,6 +361,7 @@ export function createPnpmHardlinksMcpServer(
             includeOrphans: include_orphans ?? false,
             workerId: worker_id,
             projectDir: project_dir,
+            signal: extra.signal,
           })
         );
       } catch (err) {

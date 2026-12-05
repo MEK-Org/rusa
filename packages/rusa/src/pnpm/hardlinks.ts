@@ -21,6 +21,8 @@ export interface PnpmHardlinkCheckResult {
   storeDir: string;
   sampled: number;
   problems: PnpmHardlinkProblem[];
+  /** True when `shouldStop` ended the sample early; `problems` then covers only the files read. */
+  stopped: boolean;
 }
 
 export interface PnpmRelinkResult {
@@ -117,12 +119,19 @@ export async function checkPnpmHardlinks(opts: {
   projectDir: string;
   storeDir: string;
   sampleLimit?: number;
+  /** Polled before each sampled file; returning true ends the sample as `stopped`. */
+  shouldStop?: () => boolean;
 }): Promise<PnpmHardlinkCheckResult> {
   const sampleLimit = opts.sampleLimit ?? 64;
   const files = await collectPackageFiles(virtualStoreDir(opts.projectDir), sampleLimit);
   const problems: PnpmHardlinkProblem[] = [];
+  let stopped = false;
 
   for (const file of files) {
+    if (opts.shouldStop?.()) {
+      stopped = true;
+      break;
+    }
     const fileStat = await stat(file);
     const storeFile = await pnpmStoreFileForContent(file, opts.storeDir);
     if (!(await exists(storeFile))) {
@@ -143,6 +152,7 @@ export async function checkPnpmHardlinks(opts: {
     storeDir: opts.storeDir,
     sampled: files.length,
     problems,
+    stopped,
   };
 }
 
@@ -151,9 +161,8 @@ export async function relinkPnpmProject(opts: {
   storeDir: string;
   dryRun?: boolean;
   /**
-   * Polled before each file is counted or changed. Returning true ends the pass
-   * without touching further files (#1379: a worker whose run starts while the
-   * scan is suspended must be left alone from then on).
+   * Polled before each file. Returning true ends the pass as `stopped` (#1379:
+   * a dry run, which holds no runs, stops reading a worker that gets one).
    */
   shouldStop?: () => boolean;
 }): Promise<PnpmRelinkResult> {
@@ -192,65 +201,36 @@ export async function relinkPnpmProject(opts: {
       result.alreadyLinked += 1;
       continue;
     }
-    // Everything above ran across awaits. The caller keeps the worker from
-    // starting runs for the whole pass (ActorMesh.holdRuns); as a backstop,
-    // liveness and the file's stat are re-checked as the last step before the
-    // change: in a dry run before counting, otherwise after the store link is
-    // staged at a temporary name and immediately before the single rename.
-    //
-    // Replace the file only if it is still the same unlinked file with the
-    // same size and mtime, so a writer's content is never swapped for the
-    // store's. This catches replacement (new inode) and resizing writes; a
-    // same-size in-place rewrite inside one filesystem timestamp tick is not
-    // visible to stat.
-    const changedSinceHash = async (): Promise<boolean> => {
-      const current = await stat(file).catch(() => null);
-      return (
-        current === null ||
-        current.ino !== before.ino ||
-        current.nlink !== before.nlink ||
-        current.size !== before.size ||
-        current.mtimeMs !== before.mtimeMs
-      );
-    };
-    const stopBeforeChange = () => {
-      result.scanned -= 1;
-      result.stopped = true;
-    };
-
     if (opts.dryRun) {
-      const changed = await changedSinceHash();
-      // Synchronous, with no await between it and the count.
-      if (opts.shouldStop?.()) {
-        stopBeforeChange();
-        break;
-      }
-      if (changed) result.failed += 1;
-      else result.relinked += 1;
+      result.relinked += 1;
       continue;
     }
 
+    // A write pass's caller holds the worker's runs (ActorMesh.holdRuns), so
+    // no mesh run starts while this file is changed. Against anything else
+    // writing it, the file is replaced only if it is still the same unlinked
+    // file with the same size and mtime it had when hashed, checked after the
+    // store link is staged at a temporary name and before the single rename.
+    // This catches replacement (new inode) and resizing writes; a same-size
+    // in-place rewrite inside one filesystem timestamp tick is not visible to
+    // stat, and the rename itself is unconditional.
     const tmp = join(dirname(file), `.${basename(file)}.rusa-hardlink-${process.pid}`);
     const dropTmp = () =>
       unlink(tmp).catch(() => {
         /* absent */
       });
-    if (opts.shouldStop?.()) {
-      stopBeforeChange();
-      break;
-    }
     try {
       await dropTmp();
       await link(storeFile, tmp);
-      const changed = await changedSinceHash();
-      // Synchronous, with no await between it and issuing the rename.
-      const stop = opts.shouldStop?.() === true;
-      if (stop || changed) {
+      const current = await stat(file).catch(() => null);
+      if (
+        current === null ||
+        current.ino !== before.ino ||
+        current.nlink !== before.nlink ||
+        current.size !== before.size ||
+        current.mtimeMs !== before.mtimeMs
+      ) {
         await dropTmp();
-        if (stop) {
-          stopBeforeChange();
-          break;
-        }
         result.failed += 1;
         continue;
       }

@@ -1,4 +1,5 @@
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -15,7 +16,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { pnpmStoreFileForContent } from "../pnpm/hardlinks.js";
 import { InMemoryActorRepository } from "../repositories/in-memory-actor-repository.js";
 import {
@@ -25,6 +26,20 @@ import {
   PnpmRelinkBusyError,
   runForceRelinkWorkers,
 } from "./pnpm-hardlinks-mcp.js";
+
+// A pass-through `link`, so a test can act right after a file was hashed and
+// its store link is being staged. With no hook set it is the real call.
+const linkHook = vi.hoisted(() => ({ current: null as null | (() => void) }));
+vi.mock("node:fs/promises", async () => {
+  // `importOriginal` yields an empty namespace for this builtin here; the same
+  // functions are reachable as `node:fs`'s `promises`.
+  const actual = (await vi.importActual<typeof import("node:fs")>("node:fs")).promises;
+  const link = async (...args: Parameters<typeof actual.link>) => {
+    linkHook.current?.();
+    await actual.link(...args);
+  };
+  return { ...actual, default: { ...actual, link }, link };
+});
 
 async function connect(server: McpServer): Promise<Client> {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -43,12 +58,14 @@ describe("pnpm hardlinks MCP", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    linkHook.current = null;
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  async function fixture(runningThreadIds: string[] | (() => Iterable<string>) = []): Promise<
+  /** `running` lists the workers with a run underway, read live when a function. */
+  async function fixture(running: string[] | (() => Iterable<string>) = []): Promise<
     PnpmHardlinksToolDeps & {
       projectDir: string;
       storeDir: string;
@@ -96,8 +113,8 @@ describe("pnpm hardlinks MCP", () => {
         actorId === "root" && capability === PNPM_HARDLINKS_MCP_NAME,
       workersDir,
       actors: registry,
-      runningThreadIds:
-        typeof runningThreadIds === "function" ? runningThreadIds : () => runningThreadIds,
+      hasRunUnderway: (workerId: string) =>
+        new Set(typeof running === "function" ? running() : running).has(workerId),
       holdRuns: (workerId: string) => {
         held.set(workerId, (held.get(workerId) ?? 0) + 1);
         return () => {
@@ -300,9 +317,10 @@ describe("pnpm hardlinks MCP", () => {
       callerGivesUp = () => resolve("caller-timeout");
     });
     let deps!: Awaited<ReturnType<typeof fixture>>;
+    // The caller gives up at the idle check, before any file is touched.
     deps = await fixture(() => {
       reads.push(deps.held.get("worker-1"));
-      if (reads.length === 5) callerGivesUp();
+      callerGivesUp();
       return [];
     });
     const files = await addCopiedFiles(deps, 20);
@@ -312,7 +330,6 @@ describe("pnpm hardlinks MCP", () => {
     };
 
     const scan = runForceRelinkWorkers(deps, { dryRun: false });
-    // The caller gives up while the scan is mid-pass; the worker stays held.
     const callerSaw = await Promise.race([scan.then(() => "settled"), callerTimeout]);
     expect(callerSaw).toBe("caller-timeout");
     expect(deps.held.get("worker-1")).toBe(1);
@@ -321,29 +338,10 @@ describe("pnpm hardlinks MCP", () => {
     expect(summary[0]?.projects[0]).toEqual(
       expect.objectContaining({ relinked: 21, failed: 0, invariantProblems: 0 })
     );
-    // Every liveness read, from the first idle check to the last pre-rename
-    // check, happened under the hold, and the hold outlived every rename.
-    expect(reads.length).toBeGreaterThan(20);
-    expect(reads.every((count) => count === 1)).toBe(true);
+    // A write pass reads liveness once, under the hold, and then relies on the
+    // hold alone; the hold outlived every rename and the invariant sample.
+    expect(reads).toEqual([1]);
     expect(linkedAtRelease).toEqual(files.map(() => true));
-    expect(deps.held.get("worker-1")).toBe(0);
-  });
-
-  it("releases the hold when a relink fails its invariant (#1379)", async () => {
-    const deps = await fixture();
-    const file = join(
-      deps.projectDir,
-      "node_modules",
-      ".pnpm",
-      "left-pad@1.3.0",
-      "node_modules",
-      "left-pad",
-      "index.js"
-    );
-    linkSync(file, join(deps.projectDir, "decoy.js"));
-    await expect(runForceRelinkWorkers(deps, { dryRun: false })).rejects.toThrow(
-      /did not converge/
-    );
     expect(deps.held.get("worker-1")).toBe(0);
   });
 
@@ -379,54 +377,78 @@ describe("pnpm hardlinks MCP", () => {
     await expect(runForceRelinkWorkers(deps, { dryRun: false })).rejects.toThrow(
       /pnpm hardlink relink did not converge/
     );
+    // The hold is released on the error path too.
+    expect(deps.held.get("worker-1")).toBe(0);
   });
 
-  it("stops touching a worker whose run starts after the scan began (#1379)", async () => {
-    // The first liveness read (the per-worker gate) sees the worker idle; every
-    // later read sees its run, as if it started while the scan was suspended.
+  it("a dry run takes no hold and creates no store (#1379)", async () => {
+    const deps = await fixture();
+    rmSync(deps.storeDir, { recursive: true, force: true });
+
+    const summary = await runForceRelinkWorkers(deps, { dryRun: true });
+
+    expect(summary[0]?.projects[0]).toEqual(
+      expect.objectContaining({ scanned: 1, missingStoreFile: 1, failed: 0 })
+    );
+    expect(existsSync(deps.storeDir)).toBe(false);
+    expect(deps.held.size).toBe(0);
+  });
+
+  it("a dry run stops reading a worker whose run starts, before its next project (#1379)", async () => {
+    // Read 1 (the worker gate) sees the worker idle; the project gate sees its run.
     let reads = 0;
     const deps = await fixture(() => (reads++ === 0 ? [] : ["worker-1"]));
-    const files = await addCopiedFiles(deps, 5);
 
-    const summary = await runForceRelinkWorkers(deps, { dryRun: false });
-
-    expect(summary).toEqual([
+    expect(await runForceRelinkWorkers(deps, { dryRun: true })).toEqual([
       { workerId: "worker-1", skipped: "run started during maintenance", projects: [] },
     ]);
-    for (const file of files) expect(statSync(file).nlink).toBe(1);
+    expect(deps.held.size).toBe(0);
   });
 
-  it("stops mid-project and reports partial counts when a run starts between files (#1379)", async () => {
-    let files: string[] = [];
-    // The worker's run starts as soon as the first relink has landed.
-    const deps = await fixture(() =>
-      files.some((file) => statSync(file).nlink > 1) ? ["worker-1"] : []
-    );
-    files = [
-      join(
-        deps.projectDir,
-        "node_modules",
-        ".pnpm",
-        "left-pad@1.3.0",
-        "node_modules",
-        "left-pad",
-        "index.js"
-      ),
-      ...(await addCopiedFiles(deps, 20)),
-    ];
+  it("a dry run stops mid-project and reports partial counts when a run starts between files (#1379)", async () => {
+    // Reads: worker gate (1), project gate (2), then one per file; the run
+    // starts at read 6, after three files were counted.
+    let reads = 0;
+    const deps = await fixture(() => (++reads >= 6 ? ["worker-1"] : []));
+    await addCopiedFiles(deps, 20);
 
-    const summary = await runForceRelinkWorkers(deps, { dryRun: false });
+    const [worker] = await runForceRelinkWorkers(deps, { dryRun: true });
 
-    const worker = summary[0];
     expect(worker?.skipped).toBe("run started during maintenance");
     expect(worker?.projects).toEqual([]);
-    const partial = worker?.interruptedProject;
-    expect(partial?.failed).toBe(0);
-    expect(partial?.relinked).toBe(1);
-    expect(partial?.scanned).toBeLessThan(21);
-    // Every relink the summary claims happened, and nothing after the stop did.
-    const linked = files.filter((file) => statSync(file).nlink > 1).length;
-    expect(linked).toBe(partial?.relinked);
+    expect(worker?.interruptedProject).toEqual(
+      expect.objectContaining({ projectDir: deps.projectDir, scanned: 3, failed: 0 })
+    );
+  });
+
+  it("a dry run reports an interrupted invariant sample when a run starts during it (#1379)", async () => {
+    // One file: reads 1-3 are the worker gate, project gate and the file; read
+    // 4 is the first sampled file.
+    let reads = 0;
+    const deps = await fixture(() => (++reads >= 4 ? ["worker-1"] : []));
+
+    expect(await runForceRelinkWorkers(deps, { dryRun: true })).toEqual([
+      {
+        workerId: "worker-1",
+        skipped: "run started during maintenance",
+        projects: [],
+        interruptedProject: expect.objectContaining({ scanned: 1, relinked: 1, failed: 0 }),
+      },
+    ]);
+  });
+
+  it("reports a dry run's read error as the interruption when the worker's run caused it (#1379)", async () => {
+    let reads = 0;
+    const racing = await fixture(() => (++reads >= 3 ? ["worker-1"] : []));
+    const racingManifest = join(racing.projectDir, "node_modules", ".modules.yaml");
+    unlinkSync(racingManifest);
+    mkdirSync(racingManifest);
+    // Reads 1-2 are the worker and project gates; the manifest read then fails
+    // and read 3, after the error, finds the run underway. (With the worker
+    // idle the same error surfaces; see the unreadable-manifest test.)
+    expect(await runForceRelinkWorkers(racing, { dryRun: true })).toEqual([
+      { workerId: "worker-1", skipped: "run started during maintenance", projects: [] },
+    ]);
   });
 
   it("leaves a file alone when it changes between hashing and relinking (#1379)", async () => {
@@ -438,66 +460,46 @@ describe("pnpm hardlinks MCP", () => {
       "left-pad",
       "index.js"
     );
-    let projectDir = "";
-    let reads = 0;
-    // Reads: worker gate, project gate, before the file, then after hashing it
-    // (before the store link is staged). Simulate an outside writer there; the
-    // stat re-check just before the rename must catch it.
-    const deps = await fixture(() => {
-      reads += 1;
-      if (reads === 4)
-        writeFileSync(join(projectDir, file), "module.exports = changedByAnotherWriter;\n");
-      return [];
-    });
-    projectDir = deps.projectDir;
+    const deps = await fixture();
+    const path = join(deps.projectDir, file);
+    // A writer outside the mesh changes the file after it was hashed, as its
+    // store link is staged; the stat re-check before the rename must catch it.
+    linkHook.current = () => {
+      linkHook.current = null;
+      writeFileSync(path, "module.exports = changedByAnotherWriter;\n");
+    };
 
     await expect(runForceRelinkWorkers(deps, { dryRun: false })).rejects.toThrow(
       /did not converge[\s\S]*failed=1/
     );
-    expect(readFileSync(join(projectDir, file), "utf8")).toBe(
-      "module.exports = changedByAnotherWriter;\n"
-    );
-    expect(statSync(join(projectDir, file)).nlink).toBe(1);
+    expect(readFileSync(path, "utf8")).toBe("module.exports = changedByAnotherWriter;\n");
+    expect(statSync(path).nlink).toBe(1);
+    expect(readdirSync(dirname(path)).filter((name) => name.includes("rusa-hardlink"))).toEqual([]);
   });
 
-  // Liveness reads per file: worker gate (1), project gate (2), before the file
-  // (3), after hashing and before the store link is staged at a temporary name
-  // (4), and after the staged link and final stat, synchronously before the
-  // rename is issued (5). These are the backstop behind the run hold, which the
-  // fixture's stub records but does not enforce.
-  it.each([
-    { startsAtRead: 4, during: "hashing, before the store link is staged" },
-    { startsAtRead: 5, during: "staging and the final stat, just before the rename" },
-  ])("leaves the file untouched when a run starts during $during (#1379)", async ({
-    startsAtRead,
-  }) => {
-    const file = join(
-      "node_modules",
-      ".pnpm",
-      "left-pad@1.3.0",
-      "node_modules",
-      "left-pad",
-      "index.js"
-    );
-    let reads = 0;
-    const deps = await fixture(() => (++reads >= startsAtRead ? ["worker-1"] : []));
-    const path = join(deps.projectDir, file);
-    const inode = statSync(path).ino;
+  it("releases each worker before the next, and starts no further worker once the caller cancels (#1379)", async () => {
+    const deps = await fixture();
+    mkdirSync(join(deps.workersDir, "worker-2"), { recursive: true });
+    deps.actors.upsert({
+      id: "worker-2",
+      charter: "test",
+      parentId: "root",
+      status: "active",
+      createdAt: "2026-06-30T00:00:00.000Z",
+    });
+    const caller = new AbortController();
+    const heldAtRelease: Array<[string, number | undefined]> = [];
+    deps.onRelease.current = (workerId) => {
+      heldAtRelease.push([workerId, deps.held.get("worker-2")]);
+      caller.abort(); // the caller gives up during worker-1's pass
+    };
 
-    const summary = await runForceRelinkWorkers(deps, { dryRun: false });
+    const summary = await runForceRelinkWorkers(deps, { dryRun: false, signal: caller.signal });
 
-    expect(summary).toEqual([
-      {
-        workerId: "worker-1",
-        skipped: "run started during maintenance",
-        projects: [],
-        interruptedProject: expect.objectContaining({ scanned: 0, relinked: 0, failed: 0 }),
-      },
-    ]);
-    expect(statSync(path).ino).toBe(inode);
-    expect(statSync(path).nlink).toBe(1);
-    expect(readFileSync(path, "utf8")).toBe("module.exports = leftPad;\n");
-    expect(readdirSync(dirname(path)).filter((name) => name.includes("rusa-hardlink"))).toEqual([]);
+    expect(summary.map((worker) => worker.workerId)).toEqual(["worker-1"]);
+    expect(heldAtRelease).toEqual([["worker-1", undefined]]);
+    expect(deps.held.get("worker-1")).toBe(0);
+    expect(deps.held.has("worker-2")).toBe(false);
   });
 
   it("refuses a second scan while one is running (#1379)", async () => {
@@ -592,6 +594,14 @@ describe("pnpm hardlinks MCP", () => {
         projects: [expect.objectContaining({ projectDir: deps.projectDir, relinked: 1 })],
       },
     ]);
+    // The same project with a trailing separator is still that project.
+    expect(
+      await runForceRelinkWorkers(deps, {
+        dryRun: true,
+        workerId: "worker-1",
+        projectDir: `${deps.projectDir}/`,
+      })
+    ).toEqual(summary);
     await expect(
       runForceRelinkWorkers(deps, { workerId: "worker-1", projectDir: deps.workersDir })
     ).rejects.toThrow(/no pnpm project/);
