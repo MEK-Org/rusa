@@ -1037,6 +1037,8 @@ export class ActorMesh {
   private readonly responsiveInterruption?: ShadowResponsiveInterruptionClassifier;
   private readonly responsiveInterruptionMode: "shadow" | "active";
   private readonly activeSuppressions = new Map<string, ActiveInterruptionSuppression>();
+  /** Outstanding {@link holdRuns} counts per actor (#1379). */
+  private readonly runHolds = new Map<string, number>();
   private readonly reactToChatMessage?: ActorMeshOptions["reactToChatMessage"];
   private readonly grantable: ReadonlySet<string>;
   private readonly customMcpUserIds: ReadonlyMap<string, string>;
@@ -6210,7 +6212,11 @@ export class ActorMesh {
   prepareRun(id: string): boolean {
     const rec = this.actors.get(id);
     if (!rec || rec.status !== "active") return false;
-    if (this.allCandidatesHalted(this.launchModelConfig(id)) || this.isShuttingDown()) {
+    if (
+      this.allCandidatesHalted(this.launchModelConfig(id)) ||
+      this.isShuttingDown() ||
+      this.runHolds.has(id)
+    ) {
       return false;
     }
     if (!this.validateCombinedEffectiveTarget(id)) {
@@ -6278,6 +6284,35 @@ export class ActorMesh {
   }
 
   /**
+   * Keep `actorId` from starting runs until the returned release is called
+   * (#1379): host maintenance that rewrites an idle worker's files needs it to
+   * stay idle for the whole operation, not just at one check. Both admission
+   * boundaries refuse while held — the pre-run gate and the final admission a
+   * queued run passes just before it launches — so a run that was queued when
+   * the hold began is dropped at launch with its work left unhandled. A run
+   * already past admission is not stopped; the holder must still find the
+   * actor idle (after one macrotask, see `waitForQuiescence`) before relying
+   * on the hold. Holds nest. The last release dispatches any durable work that
+   * arrived meanwhile; releasing twice is a no-op.
+   */
+  holdRuns(actorId: string): () => void {
+    const id = this.resolveThreadId(actorId);
+    this.runHolds.set(id, (this.runHolds.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.runHolds.get(id) ?? 1) - 1;
+      if (remaining > 0) {
+        this.runHolds.set(id, remaining);
+        return;
+      }
+      this.runHolds.delete(id);
+      if (this.hasRunnableInbox(id)) this.wake(id, "run hold release");
+    };
+  }
+
+  /**
    * The durable-work half of the run admission predicate, shared by every
    * admission boundary: worker factory contexts and the host-wired root.
    */
@@ -6321,7 +6356,9 @@ export class ActorMesh {
         return this.hasRunnableInbox(record.id);
       },
       admitRun: ({ responsive }) =>
-        this.hasRunnableInbox(record.id) && (responsive || !this.isVoiceSessionActive(record.id)),
+        !this.runHolds.has(record.id) &&
+        this.hasRunnableInbox(record.id) &&
+        (responsive || !this.isVoiceSessionActive(record.id)),
       onRuntimeStateChanged: (state) => this.actorRuntimeStateChanged(record.id, state),
       onQueuedRunCancelled: () => this.clearSelection(record.id),
     };

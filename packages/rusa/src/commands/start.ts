@@ -2783,6 +2783,7 @@ async function composeStart(
     workersDir,
     actors,
     runningThreadIds: () => mesh.activeRunThreadIds(),
+    holdRuns: (workerId) => mesh.holdRuns(workerId),
   };
   const selectedInboxEntriesForActor = createSelectedInboxEntriesAccessor(
     { selectedInboxEntries: (actorId) => mesh.selectedInboxEntries(actorId) },

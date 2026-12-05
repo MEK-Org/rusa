@@ -48,9 +48,16 @@ describe("pnpm hardlinks MCP", () => {
     }
   });
 
-  async function fixture(
-    runningThreadIds: string[] | (() => Iterable<string>) = []
-  ): Promise<PnpmHardlinksToolDeps & { projectDir: string; storeDir: string }> {
+  async function fixture(runningThreadIds: string[] | (() => Iterable<string>) = []): Promise<
+    PnpmHardlinksToolDeps & {
+      projectDir: string;
+      storeDir: string;
+      /** Outstanding holds per worker. */
+      held: Map<string, number>;
+      /** Called inside each release, before the hold count drops. */
+      onRelease: { current: (workerId: string) => void };
+    }
+  > {
     const root = mkdtempSync(join(tmpdir(), "mc-pnpm-hardlinks-mcp-"));
     tempDirs.push(root);
     const workersDir = join(root, "workers");
@@ -81,6 +88,8 @@ describe("pnpm hardlinks MCP", () => {
       status: "active",
       createdAt: "2026-06-30T00:00:00.000Z",
     });
+    const held = new Map<string, number>();
+    const onRelease = { current: (_workerId: string) => {} };
     return {
       // Only "root" holds the pnpm-hardlinks capability in this fixture.
       hasCapability: (actorId: string, capability: string) =>
@@ -89,8 +98,17 @@ describe("pnpm hardlinks MCP", () => {
       actors: registry,
       runningThreadIds:
         typeof runningThreadIds === "function" ? runningThreadIds : () => runningThreadIds,
+      holdRuns: (workerId: string) => {
+        held.set(workerId, (held.get(workerId) ?? 0) + 1);
+        return () => {
+          onRelease.current(workerId);
+          held.set(workerId, (held.get(workerId) ?? 0) - 1);
+        };
+      },
       projectDir,
       storeDir,
+      held,
+      onRelease,
     };
   }
 
@@ -275,6 +293,74 @@ describe("pnpm hardlinks MCP", () => {
     expect(summary[0]?.projects[0]).toEqual(
       expect.objectContaining({ missingStoreFile: 1, failed: 0, invariantProblems: 0 })
     );
+  });
+
+  it("holds the worker through its last rename and invariant check, past a caller timeout (#1379)", async () => {
+    const reads: Array<number | undefined> = [];
+    let callerGivesUp!: () => void;
+    const callerTimeout = new Promise<string>((resolve) => {
+      callerGivesUp = () => resolve("caller-timeout");
+    });
+    let deps!: Awaited<ReturnType<typeof fixture>>;
+    deps = await fixture(() => {
+      reads.push(deps.held.get("worker-1"));
+      if (reads.length === 5) callerGivesUp();
+      return [];
+    });
+    const files = await addCopiedFiles(deps, 20);
+    let linkedAtRelease: boolean[] = [];
+    deps.onRelease.current = () => {
+      linkedAtRelease = files.map((file) => statSync(file).nlink > 1);
+    };
+
+    const scan = runForceRelinkWorkers(deps, { dryRun: false });
+    // The caller gives up while the scan is mid-pass; the worker stays held.
+    const callerSaw = await Promise.race([scan.then(() => "settled"), callerTimeout]);
+    expect(callerSaw).toBe("caller-timeout");
+    expect(deps.held.get("worker-1")).toBe(1);
+
+    const summary = await scan;
+    expect(summary[0]?.projects[0]).toEqual(
+      expect.objectContaining({ relinked: 21, failed: 0, invariantProblems: 0 })
+    );
+    // Every liveness read, from the first idle check to the last pre-rename
+    // check, happened under the hold, and the hold outlived every rename.
+    expect(reads.length).toBeGreaterThan(20);
+    expect(reads.every((count) => count === 1)).toBe(true);
+    expect(linkedAtRelease).toEqual(files.map(() => true));
+    expect(deps.held.get("worker-1")).toBe(0);
+  });
+
+  it("releases the hold when a relink fails its invariant (#1379)", async () => {
+    const deps = await fixture();
+    const file = join(
+      deps.projectDir,
+      "node_modules",
+      ".pnpm",
+      "left-pad@1.3.0",
+      "node_modules",
+      "left-pad",
+      "index.js"
+    );
+    linkSync(file, join(deps.projectDir, "decoy.js"));
+    await expect(runForceRelinkWorkers(deps, { dryRun: false })).rejects.toThrow(
+      /did not converge/
+    );
+    expect(deps.held.get("worker-1")).toBe(0);
+  });
+
+  it("holds before the idle check and releases a worker it finds running (#1379)", async () => {
+    let deps!: Awaited<ReturnType<typeof fixture>>;
+    const heldAtCheck: Array<number | undefined> = [];
+    deps = await fixture(() => {
+      heldAtCheck.push(deps.held.get("worker-1"));
+      return ["worker-1"];
+    });
+    expect(await runForceRelinkWorkers(deps, { dryRun: false })).toEqual([
+      { workerId: "worker-1", skipped: "run in progress", projects: [] },
+    ]);
+    expect(heldAtCheck).toEqual([1]);
+    expect(deps.held.get("worker-1")).toBe(0);
   });
 
   it("fails loudly on a genuine not-same-inode invariant problem", async () => {

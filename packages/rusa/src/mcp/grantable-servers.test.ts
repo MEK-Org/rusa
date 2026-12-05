@@ -136,6 +136,7 @@ describe("grantable capabilities allow-list ", () => {
           workersDir: "/tmp/grantable-servers-test-workers",
           actors: new InMemoryActorRepository(),
           runningThreadIds: () => [],
+          holdRuns: () => () => {},
         },
       },
     });

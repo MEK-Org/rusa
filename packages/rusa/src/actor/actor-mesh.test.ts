@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import Database from "better-sqlite3";
@@ -33,6 +33,7 @@ import { SqliteInboxRepository } from "../db/repositories/sqlite-inbox-repositor
 import type { IssueClient } from "../gitops/issue-client.js";
 import { resolveMeshGitIdentity } from "../gitops/mesh-git-identity.js";
 import { createObligationsMcpServer } from "../mcp/obligations-mcp.js";
+import { type PnpmHardlinksToolDeps, runForceRelinkWorkers } from "../mcp/pnpm-hardlinks-mcp.js";
 import { MESH_SYSTEM, resolveStampedAuthor } from "../mcp/stamp.js";
 import { createTrackerMcpServer } from "../mcp/tracker-mcp.js";
 import {
@@ -44,6 +45,7 @@ import {
 import type { Obligation } from "../obligations/obligation.js";
 import { canManageObligation, resolveObligationOwner } from "../obligations/owner.js";
 import type { Logger } from "../observability/logger.js";
+import { pnpmStoreFileForContent } from "../pnpm/hardlinks.js";
 import { FakeProvider } from "../providers/fake-provider.js";
 import {
   assertConcreteModelConfig,
@@ -1014,6 +1016,49 @@ describe("ActorMesh", () => {
     mesh.sendMessage(id, "begin", "root");
     await tick();
     expect(fake(id).calls).toHaveLength(1); // both clear → runs
+  });
+
+  it("holdRuns keeps an actor from starting runs until the last release, then dispatches waiting work (#1379)", async () => {
+    const { mesh, fake, tick } = setup();
+    const id = mesh.spawn({ charter: "do work", parentId: "root" });
+    const releaseOuter = mesh.holdRuns(id);
+    const releaseInner = mesh.holdRuns(id);
+    mesh.sendMessage(id, "begin", "root");
+    await tick();
+    expect(fake(id).calls).toHaveLength(0); // held → the pre-run gate refuses
+
+    releaseInner();
+    releaseInner(); // a second release of the same hold is a no-op
+    await tick();
+    expect(fake(id).calls).toHaveLength(0); // the outer hold still stands
+
+    releaseOuter();
+    await tick();
+    expect(fake(id).calls).toHaveLength(1); // the work that waited runs without a new message
+  });
+
+  it("holdRuns drops a run that was already queued when the hold began at its launch admission (#1379)", async () => {
+    const d = deferredProvider();
+    const { mesh, tick } = setup({ maxConcurrent: 1, sharedProvider: d.provider });
+    const blocker = mesh.spawn({ charter: "blocker", parentId: "root" });
+    const worker = mesh.spawn({ charter: "worker", parentId: "root" });
+    mesh.sendMessage(blocker, "hold the slot", "root");
+    mesh.sendMessage(worker, "work", "root");
+    await tick();
+    expect(mesh.queuedThreadIds()).toEqual(new Set([worker]));
+
+    const release = mesh.holdRuns(worker);
+    d.releaseAll(); // the slot frees; the queued worker reaches final admission
+    await tick();
+    expect(mesh.runningThreadIds().has(worker)).toBe(false);
+    expect(mesh.queuedThreadIds().has(worker)).toBe(false);
+    expect(d.pending()).toBe(0);
+
+    release();
+    await tick();
+    expect(mesh.runningThreadIds()).toEqual(new Set([worker]));
+    d.releaseAll();
+    await tick();
   });
 
   describe("maintenance shutdown composed through the tool entrypoint (#1225)", () => {
@@ -17901,5 +17946,96 @@ describe("obligation manage policy at the write (#1289)", () => {
     expect(repo.require("target").completionMatcher).toBeNull();
     expect(repo.listOwned(worker).map((obligation) => obligation.id)).toEqual(["target"]);
     expect(effects).toEqual([]);
+  });
+});
+
+describe("pnpm relink hold through the real mesh admission boundary (#1379)", () => {
+  it("starts no run for a worker that gets work mid-scan until the scan, outliving its caller, has finished", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rusa-relink-hold-"));
+    try {
+      let released = false;
+      let linkedAtRelease = false;
+      const runStarts: Array<{ released: boolean; linked: boolean }> = [];
+      const files: string[] = [];
+      const allLinked = () => files.every((file) => statSync(file).nlink > 1);
+      const provider: CodingProvider = {
+        name: "probe",
+        providerName: "probe",
+        run: async () => {
+          runStarts.push({ released, linked: allLinked() });
+          return { success: true, output: "", exitCode: 0 };
+        },
+      };
+      const { mesh, registry } = setup({ sharedProvider: provider });
+      const worker = mesh.spawn({ charter: "worker", parentId: "root" });
+
+      const workersDir = join(root, "workers");
+      const projectDir = join(workersDir, worker, "repo");
+      const packageDir = join(
+        projectDir,
+        "node_modules",
+        ".pnpm",
+        "bulk@1.0.0",
+        "node_modules",
+        "bulk"
+      );
+      const storeDir = join(root, "store", "v10");
+      mkdirSync(packageDir, { recursive: true });
+      writeFileSync(join(projectDir, "node_modules", ".modules.yaml"), `storeDir: ${storeDir}\n`);
+      for (let i = 0; i < 40; i++) {
+        const file = join(packageDir, `f${i}.js`);
+        writeFileSync(file, `module.exports = ${i};\n`);
+        const storeFile = await pnpmStoreFileForContent(file, storeDir);
+        mkdirSync(dirname(storeFile), { recursive: true });
+        writeFileSync(storeFile, `module.exports = ${i};\n`);
+        files.push(file);
+      }
+
+      // Wired as start.ts wires the tool; the read hook only delivers work to
+      // the worker once the scan is under way and records what had started.
+      let reads = 0;
+      const runsAtRead: number[] = [];
+      let callerGivesUp!: () => void;
+      const callerTimeout = new Promise<string>((resolve) => {
+        callerGivesUp = () => resolve("caller-timeout");
+      });
+      const deps: PnpmHardlinksToolDeps = {
+        hasCapability: () => true,
+        workersDir,
+        actors: registry,
+        runningThreadIds: () => {
+          if (++reads === 3) mesh.sendMessage(worker, "work arriving mid-scan", "root");
+          if (reads === 5) callerGivesUp();
+          runsAtRead.push(runStarts.length);
+          return mesh.activeRunThreadIds();
+        },
+        holdRuns: (workerId) => {
+          const release = mesh.holdRuns(workerId);
+          return () => {
+            linkedAtRelease = allLinked();
+            released = true;
+            release();
+          };
+        },
+      };
+
+      const scan = runForceRelinkWorkers(deps, { dryRun: false });
+      const callerSaw = await Promise.race([scan.then(() => "settled"), callerTimeout]);
+      expect(callerSaw).toBe("caller-timeout");
+
+      const summary = await scan;
+      expect(summary[0]?.projects[0]).toEqual(
+        expect.objectContaining({ relinked: 40, failed: 0, invariantProblems: 0 })
+      );
+      expect(reads).toBeGreaterThan(40);
+      expect(runsAtRead.every((count) => count === 0)).toBe(true);
+      expect(linkedAtRelease).toBe(true);
+
+      // The release dispatches the work that waited; it runs on the relinked tree.
+      await vi.waitFor(() => expect(runStarts).toHaveLength(1));
+      expect(runStarts[0]).toEqual({ released: true, linked: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

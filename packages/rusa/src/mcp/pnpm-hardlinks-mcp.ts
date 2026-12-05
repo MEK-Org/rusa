@@ -24,6 +24,13 @@ export interface PnpmHardlinksToolDeps {
   workersDir: string;
   actors: ActorRepository;
   runningThreadIds: () => Iterable<string>;
+  /**
+   * Keep a worker from starting runs until the returned release is called
+   * (ActorMesh.holdRuns). The scan holds each worker for its whole pass, so it
+   * stays idle through the last rename and the invariant check, even when the
+   * MCP caller has already timed out.
+   */
+  holdRuns: (workerId: string) => () => void;
 }
 
 export interface WorkerRelinkSummary {
@@ -147,9 +154,9 @@ async function scanWorkers(
       .filter((record) => record.status === "active")
       .map((record) => record.id)
   );
-  // Read live, not once: the scan yields between files, so a worker can start a
-  // run after the scan began. It is re-checked before each project and before
-  // each file is counted or changed.
+  // Read live, not once. Each worker is held for its pass (below), so a run
+  // cannot start mid-scan; these re-checks before each project and file are a
+  // backstop that stops touching the worker if one somehow does.
   const isRunning = (workerId: string) => new Set(deps.runningThreadIds()).has(workerId);
   const summaries: WorkerRelinkSummary[] = [];
 
@@ -162,66 +169,24 @@ async function scanWorkers(
   }
 
   for (const workerId of ids) {
-    const workerDir = join(deps.workersDir, workerId);
-    if (isRunning(workerId)) {
-      summaries.push({ workerId, skipped: "run in progress", projects: [] });
-      continue;
-    }
     if (!activeIds.has(workerId) && opts?.includeOrphans !== true) {
       summaries.push({ workerId, skipped: "not active in registry", projects: [] });
       continue;
     }
-
-    let projectDirs = await findPnpmProjects(workerDir);
-    if (opts?.projectDir !== undefined) {
-      if (!projectDirs.includes(opts.projectDir)) {
-        throw new Error(`no pnpm project '${opts.projectDir}' found under worker '${workerId}'`);
-      }
-      projectDirs = [opts.projectDir];
-    }
-
-    const summary: WorkerRelinkSummary = { workerId, projects: [] };
-    for (const projectDir of projectDirs) {
+    // Hold first, then look: once held, no new run can be admitted, and a run
+    // admitted just before the hold sets its running flag within the current
+    // microtask queue, so one macrotask later the idle check is conclusive.
+    const release = deps.holdRuns(workerId);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       if (isRunning(workerId)) {
-        summary.skipped = "run started during maintenance";
-        break;
+        summaries.push({ workerId, skipped: "run in progress", projects: [] });
+        continue;
       }
-      const storeDir = await resolvePnpmStoreDir(projectDir);
-      await ensurePnpmStoreDir(storeDir);
-      const relink = await relinkPnpmProject({
-        projectDir,
-        storeDir,
-        dryRun,
-        shouldStop: () => isRunning(workerId),
-      });
-      if (relink.stopped || isRunning(workerId)) {
-        summary.skipped = "run started during maintenance";
-        summary.interruptedProject = {
-          projectDir,
-          scanned: relink.scanned,
-          relinked: relink.relinked,
-          alreadyLinked: relink.alreadyLinked,
-          missingStoreFile: relink.missingStoreFile,
-          failed: relink.failed,
-        };
-        break;
-      }
-      const invariant = await checkPnpmHardlinks({ projectDir, storeDir, sampleLimit: 64 });
-      summary.projects.push({
-        projectDir,
-        scanned: relink.scanned,
-        relinked: relink.relinked,
-        alreadyLinked: relink.alreadyLinked,
-        missingStoreFile: relink.missingStoreFile,
-        failed: relink.failed,
-        // ISSUE_NUM: missing-store files (content not in the shared CAS → unlinkable) are benign,
-        // not failures — exclude them from the convergence signal so a clean reclaim returns
-        // success. Only real problems (not-linked after relink / not-same-inode) count here.
-        invariantProblems: invariant.problems.filter((p) => p.reason !== "missing-store-file")
-          .length,
-      });
+      summaries.push(await scanWorker(deps, workerId, dryRun, opts?.projectDir, isRunning));
+    } finally {
+      release();
     }
-    summaries.push(summary);
   }
 
   if (
@@ -238,6 +203,65 @@ async function scanWorkers(
   return summaries;
 }
 
+async function scanWorker(
+  deps: PnpmHardlinksToolDeps,
+  workerId: string,
+  dryRun: boolean,
+  onlyProjectDir: string | undefined,
+  isRunning: (workerId: string) => boolean
+): Promise<WorkerRelinkSummary> {
+  const workerDir = join(deps.workersDir, workerId);
+  let projectDirs = await findPnpmProjects(workerDir);
+  if (onlyProjectDir !== undefined) {
+    if (!projectDirs.includes(onlyProjectDir)) {
+      throw new Error(`no pnpm project '${onlyProjectDir}' found under worker '${workerId}'`);
+    }
+    projectDirs = [onlyProjectDir];
+  }
+
+  const summary: WorkerRelinkSummary = { workerId, projects: [] };
+  for (const projectDir of projectDirs) {
+    if (isRunning(workerId)) {
+      summary.skipped = "run started during maintenance";
+      break;
+    }
+    const storeDir = await resolvePnpmStoreDir(projectDir);
+    await ensurePnpmStoreDir(storeDir);
+    const relink = await relinkPnpmProject({
+      projectDir,
+      storeDir,
+      dryRun,
+      shouldStop: () => isRunning(workerId),
+    });
+    if (relink.stopped || isRunning(workerId)) {
+      summary.skipped = "run started during maintenance";
+      summary.interruptedProject = {
+        projectDir,
+        scanned: relink.scanned,
+        relinked: relink.relinked,
+        alreadyLinked: relink.alreadyLinked,
+        missingStoreFile: relink.missingStoreFile,
+        failed: relink.failed,
+      };
+      break;
+    }
+    const invariant = await checkPnpmHardlinks({ projectDir, storeDir, sampleLimit: 64 });
+    summary.projects.push({
+      projectDir,
+      scanned: relink.scanned,
+      relinked: relink.relinked,
+      alreadyLinked: relink.alreadyLinked,
+      missingStoreFile: relink.missingStoreFile,
+      failed: relink.failed,
+      // ISSUE_NUM: missing-store files (content not in the shared CAS → unlinkable) are benign,
+      // not failures — exclude them from the convergence signal so a clean reclaim returns
+      // success. Only real problems (not-linked after relink / not-same-inode) count here.
+      invariantProblems: invariant.problems.filter((p) => p.reason !== "missing-store-file").length,
+    });
+  }
+  return summary;
+}
+
 export function createPnpmHardlinksMcpServer(
   deps: PnpmHardlinksToolDeps,
   selfId: string
@@ -249,7 +273,7 @@ export function createPnpmHardlinksMcpServer(
     {
       title: "Relink idle worker pnpm package files",
       description:
-        "Host maintenance (requires the 'pnpm-hardlinks' capability): host-side relink of idle worker node_modules package files to the shared pnpm store. Skips workers with active runs and stops touching a worker whose run starts mid-scan; defaults to dry-run. One scan runs at a time; a call made while one is running is refused. Counts are files, not bytes reclaimed.",
+        "Host maintenance (requires the 'pnpm-hardlinks' capability): host-side relink of idle worker node_modules package files to the shared pnpm store. Skips workers with active runs and holds each scanned worker's new runs until its pass finishes (work that arrives meanwhile runs afterwards); defaults to dry-run. One scan runs at a time; a call made while one is running is refused. Counts are files, not bytes reclaimed.",
       inputSchema: {
         dry_run: z
           .boolean()
