@@ -268,9 +268,11 @@ async function relinkWorker(
 /**
  * Dry run: read-only (it does not create a missing store) and unheld. It reads
  * liveness before each project, file and sampled file, and once more before a
- * project counts as complete, and stops at the first sign of a run. A path that
- * vanished (ENOENT/ENOTDIR) while the worker has a run is that run changing the
- * tree, so it is reported as the interruption too; any other error propagates.
+ * project counts as complete, and stops when a read observes a run underway. A
+ * run that starts and ends between two reads goes unseen; the result reports
+ * observed overlap, not its absence. A path that vanished (ENOENT/ENOTDIR) while
+ * a run is observed is reported as the interruption too, with the project and
+ * its counts so far; any other error propagates.
  */
 async function dryRunWorker(
   deps: PnpmHardlinksToolDeps,
@@ -352,7 +354,7 @@ export function createPnpmHardlinksMcpServer(
     {
       title: "Relink idle worker pnpm package files",
       description:
-        "Host maintenance (requires the 'pnpm-hardlinks' capability): relink idle workers' node_modules package files to the shared pnpm store. Defaults to dry-run, which only reads and reports a worker that starts a run as interrupted. Skips workers with a run queued or in progress; a write pass delays a worker's new runs until that worker's pass ends. worker_id limits the scan to one worker; project_dir (with worker_id) to one project. A call made while a scan is running is refused. Counts are files, not bytes reclaimed.",
+        "Host maintenance (requires the 'pnpm-hardlinks' capability): relink idle workers' node_modules package files to the shared pnpm store. Defaults to dry-run, which only reads and reports a worker as interrupted when it observes a run underway. Skips workers with a run queued or in progress; a write pass delays a worker's new runs until that worker's pass ends. worker_id limits the scan to one worker; project_dir (with worker_id) to one project. Cancellation applies between workers. A call made while a scan is running is refused. Counts are files, not bytes reclaimed.",
       inputSchema: {
         dry_run: z
           .boolean()

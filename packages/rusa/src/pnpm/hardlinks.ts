@@ -37,7 +37,6 @@ export interface PnpmRelinkResult {
   stopped: boolean;
 }
 
-/** ENOENT/ENOTDIR: the path is not there (as opposed to unreadable). */
 /** A path that is not there (ENOENT) or whose parent is no longer a directory (ENOTDIR). */
 export function isAbsent(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | null)?.code;
