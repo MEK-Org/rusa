@@ -354,7 +354,7 @@ export function createPnpmHardlinksMcpServer(
     {
       title: "Relink idle worker pnpm package files",
       description:
-        "Host maintenance (requires the 'pnpm-hardlinks' capability): relink idle workers' node_modules package files to the shared pnpm store. Defaults to dry-run, which only reads and reports a worker as interrupted when it observes a run underway. Skips workers with a run queued or in progress; a write pass delays a worker's new runs until that worker's pass ends. worker_id limits the scan to one worker; project_dir (with worker_id) to one project. Cancellation applies between workers. A call made while a scan is running is refused. Counts are files, not bytes reclaimed.",
+        "Host maintenance (requires the 'pnpm-hardlinks' capability): relink idle workers' node_modules package files to the shared pnpm store. Defaults to dry-run, which only reads and reports a worker as interrupted when it observes a run underway. Skips workers with a run queued or in progress; a write pass delays a worker's new runs until that worker's pass ends. Every call lists the workers dir; worker_id limits project discovery to one worker, and project_dir (with worker_id) limits file work to one project. Cancellation applies between workers. A call made while a scan is running is refused. Counts are files, not bytes reclaimed.",
       inputSchema: {
         dry_run: z
           .boolean()
