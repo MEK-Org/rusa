@@ -33,12 +33,15 @@ import {
 import {
   type BoundedExecutionCapability,
   CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
+  COMMAND_ACK_CAPABILITY,
+  type CommandAckNegotiated,
   type EventTransferCapability,
   type FollowerUpdateCommand,
   INSTANCE_PROTOCOL_VERSION,
   WORKSPACE_SWEEP_CAPABILITY,
   type WorkspaceSweepCapability,
 } from "../remote-instances/protocol.js";
+import { FollowerCommandAckTracker } from "../remote-instances/remote-instance.js";
 import { FollowerRunMaterial } from "../remote-instances/run-material.js";
 import type { ResourceScope } from "../runtime/resource-scope.js";
 import { readBuildSentinel } from "../update/build-sentinel.js";
@@ -304,6 +307,7 @@ export async function composeFollowerStart(
   let session = "";
   /** Event transfer as advertised by the current registration; absent from older leaders. */
   let eventTransfer: FollowerEventTransferSender | undefined;
+  const commandAck = new FollowerCommandAckTracker();
   const generation = randomUUID();
   // Shutdown cancels the pending poll and any backoff, then joins the loop.
   const stopPolling = new AbortController();
@@ -483,6 +487,7 @@ export async function composeFollowerStart(
         eventTransfer?: EventTransferCapability;
         boundedExecution?: BoundedExecutionCapability;
         workspaceSweep?: WorkspaceSweepCapability;
+        commandAck?: CommandAckNegotiated;
       }>("/register", {
         platform: process.platform,
         pid: process.pid,
@@ -495,6 +500,7 @@ export async function composeFollowerStart(
         // The active `rusa start` follower supports the negotiated upload
         // file operation; the leader dispatches it only after this offer.
         chatAttachmentUpload: CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
+        commandAck: COMMAND_ACK_CAPABILITY,
       });
       if (reg.protocolVersion !== INSTANCE_PROTOCOL_VERSION) {
         log.warn("follower_protocol_mismatch", {
@@ -514,6 +520,7 @@ export async function composeFollowerStart(
       }
       session = reg.session;
       if (reg.leaderToken) leaderToken = reg.leaderToken;
+      commandAck.onRegister(reg.commandAck);
       runMaterial.accept(reg.boundedExecution);
       eventTransfer = httpEventTransferSender(
         reg.eventTransfer,
@@ -657,11 +664,11 @@ export async function composeFollowerStart(
           if (eventQueue.hasPending && !eventQueue.isFlushing) void flush();
           const commands = await post<FollowerCommand[]>(
             "/poll",
-            { parkedEvent: eventQueue.parkedHead ?? null },
+            { parkedEvent: eventQueue.parkedHead ?? null, ...commandAck.pollBody() },
             AbortSignal.any([AbortSignal.timeout(25_000), stopPolling.signal])
           );
           if (stopped) break;
-          for (const command of commands) {
+          commandAck.processBatch(commands, (command) => {
             if ("actorId" in command) {
               instance.dispatch(command);
             } else if (command.type === "workspaceSweep") {
@@ -669,7 +676,7 @@ export async function composeFollowerStart(
             } else if (command.type === "update") {
               void handleUpdate(command);
             }
-          }
+          });
           backoffMs = 500;
         } catch (err) {
           if (stopped) break;

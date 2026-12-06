@@ -26,12 +26,15 @@ import { executeFollowerUpdate, FollowerBuildRunner } from "./follower-updater.j
 import {
   type BoundedExecutionCapability,
   CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
+  COMMAND_ACK_CAPABILITY,
+  type CommandAckNegotiated,
   type EventTransferCapability,
   type FollowerUpdateCommand,
   INSTANCE_PROTOCOL_VERSION,
   WORKSPACE_SWEEP_CAPABILITY,
   type WorkspaceSweepCapability,
 } from "./protocol.js";
+import { FollowerCommandAckTracker } from "./remote-instance.js";
 import { FollowerRunMaterial } from "./run-material.js";
 
 const { values } = parseArgs({
@@ -120,6 +123,7 @@ let leaderToken: string | undefined;
 let eventTransfer: FollowerEventTransferSender | undefined;
 let stopped = false;
 const eventQueue = new FollowerEventQueue();
+const commandAck = new FollowerCommandAckTracker();
 let sendTimer: ReturnType<typeof setTimeout> | undefined;
 
 class FollowerHttpError extends Error {
@@ -246,6 +250,7 @@ async function run(): Promise<void> {
           eventTransfer?: EventTransferCapability;
           boundedExecution?: BoundedExecutionCapability;
           workspaceSweep?: WorkspaceSweepCapability;
+          commandAck?: CommandAckNegotiated;
         }>("/register", {
           platform: process.platform,
           pid: process.pid,
@@ -255,6 +260,7 @@ async function run(): Promise<void> {
           boundedExecution: runMaterial.offer,
           workspaceSweep: WORKSPACE_SWEEP_CAPABILITY,
           chatAttachmentUpload: CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
+          commandAck: COMMAND_ACK_CAPABILITY,
         });
         if (registration.protocolVersion !== INSTANCE_PROTOCOL_VERSION)
           throw new Error("Incompatible instance protocol; rebuild leader and follower");
@@ -268,6 +274,7 @@ async function run(): Promise<void> {
         }
         leaderToken = registration.leaderToken;
         session = registration.session;
+        commandAck.onRegister(registration.commandAck);
         runMaterial.accept(registration.boundedExecution);
         eventTransfer = httpEventTransferSender(
           registration.eventTransfer,
@@ -300,8 +307,9 @@ async function run(): Promise<void> {
       // blocked queue from an idle one without the logs (#880).
       const commands = await post<FollowerCommand[]>("/poll", {
         parkedEvent: eventQueue.parkedHead ?? null,
+        ...commandAck.pollBody(),
       });
-      for (const command of commands) {
+      commandAck.processBatch(commands, (command) => {
         if ("actorId" in command) {
           instance.dispatch(command);
         } else if (command.type === "workspaceSweep") {
@@ -309,7 +317,7 @@ async function run(): Promise<void> {
         } else if (command.type === "update") {
           void handleUpdate(command);
         }
-      }
+      });
       backoffMs = 500;
     } catch (error) {
       if (stopped) break;

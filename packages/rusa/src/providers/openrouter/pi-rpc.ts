@@ -7,7 +7,7 @@ import {
   formatToolError,
 } from "../live-output.js";
 
-/** Wire contract pinned to @earendil-works/pi-coding-agent 0.99.2 (#808). */
+/** Wire contract pinned to @earendil-works/pi-coding-agent 1.4.0 (#808). */
 type RecordValue = Record<string, unknown>;
 class PiAdmissionError extends Error {}
 
@@ -355,7 +355,7 @@ export class PiRpcInvocation {
    * Pi's stdout is a protocol stream, not a terminal transcript. Render only
    * readable assistant deltas, tool starts and bounded semantic failures; each
    * record has already separately ticked liveness through reportExecutionProgress.
-   * Pi 0.99.2 reports a provider failure only as an assistant message_end whose
+   * Pi 1.4.0 reports a provider failure only as an assistant message_end whose
    * structured stopReason is "error" or "aborted"; its errorMessage is upstream
    * free text, so it is neither parsed nor forwarded.
    */

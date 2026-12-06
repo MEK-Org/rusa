@@ -31,6 +31,7 @@ import { FollowerInstance } from "../remote-instances/follower-instance.js";
 import { createHarness, waitUntil } from "../remote-instances/harness.js";
 import {
   CHAT_ATTACHMENT_UPLOAD_CAPABILITY,
+  COMMAND_ACK_CAPABILITY,
   EVENT_TRANSFER_CAPABILITY,
   type EventTransferFragment,
   INSTANCE_PROTOCOL_VERSION,
@@ -512,6 +513,9 @@ describe("shared startup, role authority, and local database (#1019)", () => {
     const eventsReceived: SyntheticEvent[] = [];
     const pollCommands: FollowerCommand[] = [];
     let pollRequests = 0;
+    const pollBodies: Array<{ commandStreamId?: string; ackSeq?: number }> = [];
+    let nextPollSeq = 0;
+    let replayedFirstCommand = false;
     let registeredHeaders: Record<string, string | string[] | undefined> | undefined;
     let registeredBody: Record<string, unknown> | undefined;
     let unregisteredCalled = false;
@@ -600,6 +604,7 @@ describe("shared startup, role authority, and local database (#1019)", () => {
               session: "synth-sess-42",
               protocolVersion: INSTANCE_PROTOCOL_VERSION,
               leaderToken: "synth-leader-tok-99",
+              commandAck: { version: 1, streamId: "synth-stream-1" },
             })
           );
           return;
@@ -607,7 +612,18 @@ describe("shared startup, role authority, and local database (#1019)", () => {
 
         if (url.pathname === "/poll" && req.method === "POST") {
           pollRequests++;
-          const commands = pollCommands.splice(0);
+          const pollBody = body as { commandStreamId?: string; ackSeq?: number };
+          pollBodies.push({
+            commandStreamId: pollBody.commandStreamId,
+            ackSeq: pollBody.ackSeq,
+          });
+          const commands = pollCommands.splice(0).map((cmd) => ({ ...cmd, seq: ++nextPollSeq }));
+          const first = commands[0];
+          if (!replayedFirstCommand && first) {
+            replayedFirstCommand = true;
+            // Deliver seq 1 twice in one batch to verify start-follower deduplicates it.
+            commands.push({ ...first });
+          }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify(commands));
           return;
@@ -751,8 +767,9 @@ describe("shared startup, role authority, and local database (#1019)", () => {
     expect(registeredBody?.id).toBe("follower-node-synthetic");
     // The active `rusa start` follower entry point must offer the same upload
     // capability that the hub requires before dispatching a follower-local
-    // Chat attachment upload (#1013).
+    // Chat attachment upload (#1013), and commandAck for /poll redelivery (#1371).
     expect(registeredBody?.chatAttachmentUpload).toEqual(CHAT_ATTACHMENT_UPLOAD_CAPABILITY);
+    expect(registeredBody?.commandAck).toEqual(COMMAND_ACK_CAPABILITY);
     expect(registeredBody).not.toHaveProperty("instanceId");
     expect(registeredBody).not.toHaveProperty("bootId");
     expect(handles.instanceIdentity.instanceId).toBe("follower-node-synthetic");
@@ -765,6 +782,10 @@ describe("shared startup, role authority, and local database (#1019)", () => {
     await waitUntil(() =>
       eventsReceived.some((e) => e.actorId === "actor-synthetic-1" && e.message?.type === "ready")
     );
+    await waitUntil(() =>
+      pollBodies.some((b) => b.commandStreamId === "synth-stream-1" && (b.ackSeq ?? 0) >= 1)
+    );
+    expect(replayedFirstCommand).toBe(true);
     await waitUntil(() =>
       eventsReceived.some((e) => e.actorId === "$instance" && e.message?.type === "update_status")
     );

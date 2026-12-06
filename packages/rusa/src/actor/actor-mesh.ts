@@ -1037,6 +1037,17 @@ export class ActorMesh {
   private readonly responsiveInterruption?: ShadowResponsiveInterruptionClassifier;
   private readonly responsiveInterruptionMode: "shadow" | "active";
   private readonly activeSuppressions = new Map<string, ActiveInterruptionSuppression>();
+  /** Outstanding {@link holdRuns} counts per actor (#1379). */
+  private readonly runHolds = new Map<string, number>();
+  /** Actors a hold refused at an admission boundary; the last release wakes only these. */
+  private readonly heldBackRuns = new Set<string>();
+  /**
+   * Actors whose final admission (`admitRun`) passed and that have not yet
+   * published a runtime state since: the run is crossing into execution.
+   * {@link hasRunUnderway} counts them, so a check right after {@link holdRuns}
+   * sees a run admitted just before the hold without waiting a turn.
+   */
+  private readonly admittedRuns = new Set<string>();
   private readonly reactToChatMessage?: ActorMeshOptions["reactToChatMessage"];
   private readonly grantable: ReadonlySet<string>;
   private readonly customMcpUserIds: ReadonlyMap<string, string>;
@@ -6062,6 +6073,10 @@ export class ActorMesh {
     this.appendWakesOwed.clear();
     this.runResponsiveReadyAttention.clear();
     this.activeSuppressions.clear();
+    // Holds end only through their own release; with nothing held back, a
+    // release after shutdown wakes nothing.
+    this.heldBackRuns.clear();
+    this.admittedRuns.clear();
     this.runs.closeAll();
   }
 
@@ -6213,6 +6228,10 @@ export class ActorMesh {
     if (this.allCandidatesHalted(this.launchModelConfig(id)) || this.isShuttingDown()) {
       return false;
     }
+    if (this.runHolds.has(id)) {
+      this.heldBackRuns.add(id);
+      return false;
+    }
     if (!this.validateCombinedEffectiveTarget(id)) {
       return false;
     }
@@ -6278,6 +6297,50 @@ export class ActorMesh {
   }
 
   /**
+   * Keep `actorId` from starting runs until the returned release is called
+   * (#1379): host maintenance that rewrites an idle worker's files needs it to
+   * stay idle for the whole operation, not just at one check. Both admission
+   * boundaries refuse while held — the pre-run gate and the final admission a
+   * queued run passes just before it launches — so a run that was queued when
+   * the hold began is dropped at launch with its work left unhandled. A run
+   * already past admission is not stopped: right after taking the hold, the
+   * holder must find {@link hasRunUnderway} false before relying on it. Holds
+   * nest. If a hold refused an admission, the last release dispatches the
+   * durable work that is waiting; otherwise it wakes nothing. Releasing twice
+   * is a no-op.
+   */
+  holdRuns(actorId: string): () => void {
+    const id = this.resolveThreadId(actorId);
+    this.runHolds.set(id, (this.runHolds.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.runHolds.get(id) ?? 1) - 1;
+      if (remaining > 0) {
+        this.runHolds.set(id, remaining);
+        return;
+      }
+      this.runHolds.delete(id);
+      if (this.heldBackRuns.delete(id) && this.hasRunnableInbox(id)) {
+        this.wake(id, "run hold release");
+      }
+    };
+  }
+
+  /**
+   * Whether `actorId` has a run that is queued, running, or has passed its
+   * final admission and is starting (#1379). Synchronous. Read right after
+   * {@link holdRuns}, false means no run can start until the hold is released:
+   * every later admission is refused, and the one already decided is counted.
+   */
+  hasRunUnderway(actorId: string): boolean {
+    const id = this.resolveThreadId(actorId);
+    const actor = this.runs.liveActor(id);
+    return this.admittedRuns.has(id) || actor?.isRunning === true || actor?.isQueued === true;
+  }
+
+  /**
    * The durable-work half of the run admission predicate, shared by every
    * admission boundary: worker factory contexts and the host-wired root.
    */
@@ -6320,9 +6383,22 @@ export class ActorMesh {
         if (!this.prepareRun(record.id)) return false;
         return this.hasRunnableInbox(record.id);
       },
-      admitRun: ({ responsive }) =>
-        this.hasRunnableInbox(record.id) && (responsive || !this.isVoiceSessionActive(record.id)),
-      onRuntimeStateChanged: (state) => this.actorRuntimeStateChanged(record.id, state),
+      admitRun: ({ responsive }) => {
+        if (this.runHolds.has(record.id)) {
+          this.heldBackRuns.add(record.id);
+          return false;
+        }
+        const admitted =
+          this.hasRunnableInbox(record.id) && (responsive || !this.isVoiceSessionActive(record.id));
+        if (admitted) this.admittedRuns.add(record.id);
+        return admitted;
+      },
+      onRuntimeStateChanged: (state) => {
+        // Any published transition ends the admitted window: the run is now
+        // running, or it ended or was cancelled before starting.
+        this.admittedRuns.delete(record.id);
+        this.actorRuntimeStateChanged(record.id, state);
+      },
       onQueuedRunCancelled: () => this.clearSelection(record.id),
     };
   }

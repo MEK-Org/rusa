@@ -1896,6 +1896,7 @@ async function composeStart(
     return {
       ...(chatClient ? { chatClient } : {}),
       ...(slackClient ? { slackClient } : {}),
+      log,
       meshChat: {
         listForActor: (actorId, opts) => {
           if (dbReads) {
@@ -2781,7 +2782,8 @@ async function composeStart(
     hasCapability: (actorId, capability) => mesh.hasActiveCapability(actorId, capability),
     workersDir,
     actors,
-    runningThreadIds: () => mesh.activeRunThreadIds(),
+    hasRunUnderway: (workerId) => mesh.hasRunUnderway(workerId),
+    holdRuns: (workerId) => mesh.holdRuns(workerId),
   };
   const selectedInboxEntriesForActor = createSelectedInboxEntriesAccessor(
     { selectedInboxEntries: (actorId) => mesh.selectedInboxEntries(actorId) },
