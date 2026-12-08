@@ -2399,10 +2399,7 @@ async function composeStart(
       // A deferred or newly-open lane is a processor event, not a request to
       // re-pin every actor. Re-scan the one unclaimed list against the live
       // pacer quotes; claimed starts stay with their existing pacer/limiter
-      // handle and retain normal cancellation semantics. A responsive start
-      // refused while every candidate was exhausted has left that list, so it
-      // gets its one replay here once a candidate is eligible (#1382).
-      mesh.resumeExhaustedRefusals(isCandidateExhausted);
+      // handle and retain normal cancellation semantics.
       admissionQueue.refresh();
       const errors = tick.buckets
         .map((bucket) => `${bucket.key}=${bucket.error.toFixed(1)}`)
@@ -2469,6 +2466,10 @@ async function composeStart(
       status.freshness.stale
     );
   };
+  // Bound once the mesh exists: runs once per throttle tick after all provider
+  // statuses are applied and pacers reconciled (including when getThrottle()
+  // fails or returns null after a retained exhaustedUntil deadline expires).
+  let onQuotaThrottleTickComplete: (() => void) | null = null;
   const tickQuotaThrottle = async (): Promise<void> => {
     if (!quotaThrottleEnabled || !quotaCoordinatorClient) return;
     try {
@@ -2494,6 +2495,7 @@ async function composeStart(
       );
     } finally {
       reconcileProviderPacersFromClient(pacerFor, quotaProviders, quotaCoordinatorClient);
+      onQuotaThrottleTickComplete?.();
     }
   };
 
@@ -5362,6 +5364,10 @@ async function composeStart(
       (quotaThrottleConfig?.tickSeconds ?? 300) * 1000
     );
   }
+
+  onQuotaThrottleTickComplete = () => {
+    mesh.resumeExhaustedRefusals(isCandidateExhausted);
+  };
 
   raiseQuotaWindowMissedAlarm = (missed) => {
     const scrape = missed.scrapeFailed

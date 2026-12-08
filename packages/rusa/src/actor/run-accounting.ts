@@ -93,13 +93,15 @@ export function createRunAccounting(runs: () => ActorRunRepository): RunAccounti
  * The run-ledger lifecycle observer for one actor: it opens the run on
  * `onStart` and closes it on that run's terminal event.
  *
- * A run that never reached `onStart` opened nothing, so while no claim is
- * open its result has nothing to close. That covers every pre-launch failure,
- * for example admission refusing a responsive start because no candidate has
- * quota (#1382): the failed result still reaches the failure-routing
- * observers, but it is not a run outcome here. Only that case is skipped —
- * a result while some run is open, or for a run that did start, still goes
- * through {@link RunAccounting.complete}, so a genuine mismatch still throws.
+ * A failed result (`success: false`) for a run that never reached `onStart`
+ * opened nothing, so while no claim is open it has nothing to close. That
+ * covers every pre-launch failure, for example admission refusing a responsive
+ * start because no candidate has quota (#1382): the failed result still reaches
+ * the failure-routing observers, but it is not a run outcome here. Only that
+ * case is skipped — a `success: true` result, a duplicate `onEnd` for a run
+ * already closed, a result while some run is open, or a result for a run that
+ * did start still goes through {@link RunAccounting.complete}, so genuine
+ * mismatches still throw.
  *
  * `startedRunId` is what keeps the last case visible: when `begin`'s opening
  * write fails, no claim is open, yet the run started, and its result must
@@ -110,6 +112,7 @@ export function runAccountingListener(
   actorId: string
 ): ActorLifecycleListener {
   let startedRunId: string | undefined;
+  let lastClosedRunId: string | undefined;
   return {
     onStart: (event) => {
       startedRunId = event.runId;
@@ -117,14 +120,24 @@ export function runAccountingListener(
     },
     onEnd: (event) => {
       const started = startedRunId === event.runId;
-      if (started) startedRunId = undefined;
+      if (started) {
+        startedRunId = undefined;
+        lastClosedRunId = event.runId;
+      }
       if (event.terminal.kind === "abandoned") {
         if (event.terminal.started) {
           accounting.abandon(actorId, event.runId, event.terminal.reason);
         }
         return;
       }
-      if (!started && accounting.activeRunId(actorId) === undefined) return;
+      if (
+        !started &&
+        event.runId !== lastClosedRunId &&
+        !event.terminal.result.success &&
+        accounting.activeRunId(actorId) === undefined
+      ) {
+        return;
+      }
       accounting.complete(actorId, event.runId, event.terminal.result);
     },
   };

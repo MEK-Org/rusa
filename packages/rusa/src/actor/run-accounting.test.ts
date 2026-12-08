@@ -210,4 +210,17 @@ describe("runAccountingListener", () => {
       /actor has no active durable run: actor-a/
     );
   });
+
+  it("still throws on a duplicate onEnd for a started run or an unstarted success result", async () => {
+    const listener = runAccountingListener(accounting, "actor-a");
+    expect(() => listener.onEnd?.(ended("ghost", RESULT))).toThrow(
+      /actor has no active durable run: actor-a/
+    );
+
+    await listener.onStart?.(start("run-a"));
+    await listener.onEnd?.(ended("run-a", RESULT));
+    expect(() => listener.onEnd?.(ended("run-a", FAILED))).toThrow(
+      /actor has no active durable run: actor-a/
+    );
+  });
 });
