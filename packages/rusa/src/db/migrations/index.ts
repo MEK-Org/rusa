@@ -60,6 +60,8 @@ import { metricSamples } from "./0064_metric_samples.js";
 import { recentActivityHistoryIndexes } from "./0066_recent_activity_history_indexes.js";
 import { pushDeviceTokens } from "./0067_push_device_tokens.js";
 import { actorInboxDeliveredIndex } from "./0068_actor_inbox_delivered_index.js";
+import { instanceInboxDelivery } from "./0069_instance_inbox_delivery.js";
+import { instanceActorPointers } from "./0070_instance_actor_pointers.js";
 import type { Migration } from "./types.js";
 
 /**
@@ -132,4 +134,6 @@ export const migrations: Migration[] = [
   recentActivityHistoryIndexes,
   pushDeviceTokens,
   actorInboxDeliveredIndex,
+  instanceInboxDelivery,
+  instanceActorPointers,
 ];

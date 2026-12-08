@@ -391,9 +391,10 @@ export class PrincipalRepository {
 
   /** The relational FK proves existence; the repository also proves rootness. */
   private assertRootActor(actorId: string): void {
-    const actor = this.db.prepare("SELECT parent_id FROM actors WHERE id = ?").get(actorId) as
-      | { parent_id: string | null }
-      | undefined;
+    // A pointer row (#1020 draft) has no parent of its own here; it is never a root.
+    const actor = this.db
+      .prepare("SELECT parent_id FROM actors WHERE id = ? AND instance IS NULL")
+      .get(actorId) as { parent_id: string | null } | undefined;
     if (!actor) throw new Error(`PrincipalRepository: root actor '${actorId}' does not exist`);
     if (actor.parent_id !== null) {
       throw new Error(`PrincipalRepository: actor '${actorId}' is not a root actor`);

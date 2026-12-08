@@ -329,6 +329,7 @@ import { modelListCovers } from "../quota/model-matchers.js";
 import { ReferenceCacheService } from "../references/cache-service.js";
 import { asGitHubIssue, parseReference } from "../references/reference.js";
 import { resolveReference } from "../references/resolve.js";
+import { ActorProjection } from "../remote-instances/actor-projection.js";
 import { instanceWorkerFactory } from "../remote-instances/e2e-adapter.js";
 import { FollowerHub } from "../remote-instances/follower-hub.js";
 import type { FollowerInstance } from "../remote-instances/follower-instance.js";
@@ -2990,6 +2991,32 @@ async function composeStart(
       logger: log,
       triggerStore: followerTriggerStore,
       allowedFollowerIds,
+      ...(identity.instanceId
+        ? {
+            instanceExecution: {
+              instanceId: identity.instanceId,
+              actor: (id) => actors.get(id),
+              host: (id) => actors.pointer(id)?.instance,
+              inbox: inboxStore,
+              message: (id) => getRepositories().meshChat.getById(id),
+              quota: (followerId) =>
+                actors
+                  .list()
+                  .filter((record) => record.executionConfig?.executionTarget === followerId)
+                  .flatMap((record) =>
+                    (record.modelConfig ?? []).map((entry) => ({
+                      provider: entry.provider,
+                      model: entry.model,
+                      observedAt: new Date().toISOString(),
+                      intervalMs: candidatePacerFor(
+                        providerThrottleKey(entry.provider, config),
+                        entry.model
+                      ).governingInterval,
+                    }))
+                  ),
+            },
+          }
+        : {}),
     });
     await followerHub.listen(config.followers.bind, config.followers.port);
     const hub = followerHub;
@@ -3002,7 +3029,33 @@ async function composeStart(
   }
 
   const followerWorkerFactory = followerHub
-    ? instanceWorkerFactory(config, followerHub, { logger: log })
+    ? instanceWorkerFactory(config, followerHub, {
+        logger: log,
+        inbox: inboxStore,
+        leaderInstanceId: identity.instanceId,
+        // A link target with no pointer row is hosted on this leader.
+        pointers: (record) =>
+          [record.parentId, ...(record.handles ?? []).map((handle) => handle.id)]
+            .filter((id): id is string => typeof id === "string")
+            .map((id) => {
+              const title = actors.get(id)?.title;
+              return {
+                id,
+                instance: actors.pointer(id)?.instance ?? identity.instanceId ?? "",
+                ...(title !== undefined ? { title } : {}),
+              };
+            }),
+        handOver: (record, followerId) =>
+          actors.handOver({ id: record.id, instance: followerId }, record),
+        quota: (record) =>
+          (record.modelConfig ?? []).map((entry) => ({
+            provider: entry.provider,
+            model: entry.model,
+            observedAt: new Date().toISOString(),
+            intervalMs: candidatePacerFor(providerThrottleKey(entry.provider, config), entry.model)
+              .governingInterval,
+          })),
+      })
     : undefined;
   const createWorkerActor = opts?.e2e?.createWorkerActor ?? followerWorkerFactory;
   // The mesh is built before the configured voice client. The closure keeps
@@ -3265,6 +3318,13 @@ async function composeStart(
         discipline: mesh.runDisciplineNotice(id),
       };
     };
+
+  // A change to an actor handed to a follower updates the leader's copy only;
+  // re-installing is the request that carries it to the host (#1020 draft).
+  actors.onRemoteChange((record) => {
+    const hosted = mesh?.get(record.id);
+    if (hosted instanceof ActorProjection) hosted.reinstall();
+  });
 
   // ── Actor mesh: the root plus any worker threads it spawns ──
   mesh = new ActorMesh({
@@ -3700,7 +3760,24 @@ async function composeStart(
           )
         );
         const meshChatUrl = mcpHttp.addServer(`${id}:${MESH_CHAT_MCP_NAME}`, () =>
-          createMeshChatMcpServer(getRepositories().meshChat, id)
+          createMeshChatMcpServer(
+            {
+              getById: (messageId) => getRepositories().meshChat.getById(messageId),
+              listForActor: (actorId, options) =>
+                getRepositories().meshChat.listForActor(actorId, options),
+              ...(followerHub
+                ? {
+                    readRemote: (
+                      ref: import("../remote-instances/protocol.js").InstanceEntityRef
+                    ) => {
+                      if (!followerHub) throw new Error("Instance entity reads unavailable");
+                      return followerHub.readMessage(id, ref);
+                    },
+                  }
+                : {}),
+            },
+            id
+          )
         );
         const pnpmInstallUrl = mcpHttp.addServer(`${id}:${PNPM_INSTALL_MCP_NAME}`, () =>
           createPnpmInstallMcpServer(
