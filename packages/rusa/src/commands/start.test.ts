@@ -2129,6 +2129,25 @@ describe("runStart webhook event routing (Phase 4)", () => {
           await close();
         }
       });
+
+      it("completes the initial boot quota-throttle tick without a mesh TDZ error (#1382)", async () => {
+        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const { close, getThrottle } = await bootWithCoordinator(() => ({
+          claude: throttleStatus("claude", { intervalSeconds: 60 }),
+        }));
+        try {
+          expect(getThrottle("claude")?.intervalSeconds).toBe(60);
+          const tickWarnings = warnSpy.mock.calls
+            .map((args) => args.map(String).join(" "))
+            .filter((msg) => msg.includes("recordQuotaThrottleTick"));
+          expect(tickWarnings).toEqual([]);
+        } finally {
+          warnSpy.mockRestore();
+          await shutdownFn?.();
+          shutdownFn = undefined;
+          await close();
+        }
+      });
     });
 
     it("raises one root alarm per provider-wide governing window closing with no newer reading (#794)", async () => {

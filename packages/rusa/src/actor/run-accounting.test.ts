@@ -7,7 +7,11 @@ import {
 } from "../db/repositories/actor-run-model-config.js";
 import { ActorRunRepository } from "../db/repositories/actor-run-repository.js";
 import type { RunResult } from "../providers/types.js";
-import { createRunAccounting, type RunAccounting } from "./run-accounting.js";
+import {
+  createRunAccounting,
+  type RunAccounting,
+  runAccountingListener,
+} from "./run-accounting.js";
 
 const RESULT: RunResult = { success: true, output: "done", exitCode: 0 };
 const CODEX_LAUNCH: ActorRunModelConfig = createActorRunModelConfig({
@@ -142,5 +146,81 @@ describe("createRunAccounting", () => {
 
     accounting.complete("actor-a", a, RESULT);
     expect(accounting.activeRunId("actor-b")).toBe(b);
+  });
+});
+
+describe("runAccountingListener", () => {
+  let db: Database.Database;
+  let runs: ActorRunRepository;
+  let accounting: RunAccounting;
+  const FAILED: RunResult = { success: false, output: "model pool exhausted", exitCode: 1 };
+  const start = (runId: string) => ({
+    actorId: "actor-a",
+    runId,
+    responsive: true,
+    mode: "ordinary" as const,
+    selected: { provider: "codex", model: "gpt-5.6-sol", effort: "high" as const },
+  });
+  const ended = (runId: string, result: RunResult) => ({
+    actorId: "actor-a",
+    runId,
+    terminal: { kind: "result" as const, result },
+  });
+
+  beforeEach(() => {
+    db = new Database(":memory:");
+    runMigrations(db);
+    runs = new ActorRunRepository(db);
+    accounting = createRunAccounting(() => runs);
+  });
+
+  it("opens nothing and closes nothing for a result whose run never started (#1382)", async () => {
+    const listener = runAccountingListener(accounting, "actor-a");
+    // Admission refused the start: the run ends with a failed result and no onStart.
+    await listener.onEnd?.(ended("refused", FAILED));
+    expect(runs.getById("refused")).toBeNull();
+    expect(accounting.activeRunId("actor-a")).toBeUndefined();
+
+    // The next run that does start is accounted normally.
+    await listener.onStart?.(start("run-b"));
+    await listener.onEnd?.(ended("run-b", RESULT));
+    expect(runs.getById("run-b")).toMatchObject({ outcome: "completed", success: true });
+  });
+
+  it("still surfaces a mismatch while a started run is open", async () => {
+    const listener = runAccountingListener(accounting, "actor-a");
+    await listener.onStart?.(start("run-a"));
+    expect(() => listener.onEnd?.(ended("run-b", FAILED))).toThrow(
+      /has active durable run run-a, not run-b/
+    );
+    await listener.onEnd?.(ended("run-a", RESULT));
+    expect(runs.getById("run-a")).toMatchObject({ outcome: "completed" });
+  });
+
+  it("still surfaces the result of a started run whose opening write failed", async () => {
+    const listener = runAccountingListener(accounting, "actor-a");
+    const start_ = runs.start.bind(runs);
+    runs.start = () => {
+      throw new Error("disk full");
+    };
+    expect(() => listener.onStart?.(start("run-a"))).toThrow(/disk full/);
+    runs.start = start_;
+    // No claim is open, but the run did start, so its result is not skipped.
+    expect(() => listener.onEnd?.(ended("run-a", RESULT))).toThrow(
+      /actor has no active durable run: actor-a/
+    );
+  });
+
+  it("still throws on a duplicate onEnd for a started run or an unstarted success result", async () => {
+    const listener = runAccountingListener(accounting, "actor-a");
+    expect(() => listener.onEnd?.(ended("ghost", RESULT))).toThrow(
+      /actor has no active durable run: actor-a/
+    );
+
+    await listener.onStart?.(start("run-a"));
+    await listener.onEnd?.(ended("run-a", RESULT));
+    expect(() => listener.onEnd?.(ended("run-a", FAILED))).toThrow(
+      /actor has no active durable run: actor-a/
+    );
   });
 });

@@ -18133,3 +18133,245 @@ describe("pnpm relink hold through the real mesh admission boundary (#1379)", ()
     }
   });
 });
+
+describe("responsive recovery after pool exhaustion (#1382)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T10:00:00.000Z"));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  /**
+   * A half-hourly responsive obligation behind real admission, with every
+   * lane's quota reading controlled by `exhausted`. `refresh` is the quota
+   * update path start.ts runs after each throttle tick.
+   */
+  async function exhaustionFixture() {
+    const { PoolExhaustedError } = await import("./concurrency-limiter.js");
+    const db = new Database(":memory:");
+    runMigrations(db);
+    const repo = new ObligationRepository(
+      db,
+      (id) => id === "t1" || id === "root",
+      () => Date.now()
+    );
+    const state = { exhausted: false };
+    const queue = new UnifiedAdmissionQueue<RawProviderModelConfig>();
+    const pacer = new ProviderPacer(0);
+    const inboxStore = createMemoryInboxStore();
+    const { mesh, fake, tick } = setup({
+      inboxStore,
+      closure: repo,
+      obligations: repo,
+      providerGate: (fn, candidates, request) =>
+        queue.enqueue(
+          fn,
+          candidates.map((config) => ({ config, lane: config.provider, pacer })),
+          {
+            responsive: request.responsive,
+            threadId: request.threadId,
+            enqueueNormal: request.enqueueNormal,
+            isExhausted: () => state.exhausted,
+            onResponsivePoolExhausted: () => new PoolExhaustedError("model pool exhausted"),
+          }
+        ),
+    });
+    const worker = mesh.spawn({ charter: "half-hourly responsive", parentId: "root" });
+    const refusals: unknown[] = [];
+    const failedEnds: string[] = [];
+    mesh.lifecycleFor(worker).add({
+      onError: (event) => {
+        refusals.push(event.error);
+      },
+      onEnd: (event) => {
+        if (event.terminal.kind === "result" && !event.terminal.result.success) {
+          failedEnds.push(event.runId);
+        }
+      },
+    });
+    // The previous cycle is done before attention is wired, so the only
+    // occurrence under test is the one that comes due while exhausted.
+    repo.create({
+      id: "half-hourly",
+      title: "Half-hourly",
+      ownerId: worker,
+      responsive: true,
+      recurrence: { policy: "cron", cronExpr: "*/30 * * * *" },
+    });
+    repo.setTerminalStatus("half-hourly", "done", "previous cycle", null, worker);
+    expect(repo.get("half-hourly")?.status).toBe("scheduled");
+    repo.setReadyHeadListener(async (change) => {
+      await mesh.deliverReadyHeadAttention(
+        change.ownerId,
+        change.head === null
+          ? null
+          : {
+              id: change.head.id,
+              intent: change.head.intent,
+              responsive: change.head.effectiveResponsive,
+            },
+        change.previousHeadId,
+        change.sequence,
+        change.epoch
+      );
+    });
+    repo.setResponsiveReadyListener(async (obligation, acting) => {
+      await mesh.deliverResponsiveReadyAttention(
+        obligation.ownerId,
+        { id: obligation.id, intent: obligation.intent, readyCount: obligation.readyCount },
+        acting === obligation.ownerId
+      );
+    });
+    await tick();
+    const runs = () => fake(worker).calls.length;
+    const refresh = async () => {
+      mesh.resumeExhaustedRefusals(() => state.exhausted);
+      queue.refresh();
+      await tick();
+      await tick();
+    };
+    // The 10:30 occurrence comes due while every lane reads exhausted.
+    const refuseOccurrence = async () => {
+      state.exhausted = true;
+      vi.setSystemTime(new Date("2026-12-08T10:30:00.000Z"));
+      await repo.wakeScheduled("half-hourly", "system:mesh");
+      await tick();
+      await tick();
+    };
+    return {
+      db,
+      repo,
+      mesh,
+      tick,
+      worker,
+      state,
+      inboxStore,
+      runs,
+      refresh,
+      refuseOccurrence,
+      refusals,
+      failedEnds,
+      PoolExhaustedError,
+    };
+  }
+
+  it("gives the unserved occurrence one start once eligibility returns, none while exhausted", async () => {
+    const f = await exhaustionFixture();
+    await f.refuseOccurrence();
+    // Fail-fast reporting is unchanged: one refusal, reported as a failed run.
+    expect(f.runs()).toBe(0);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.refusals[0]).toBeInstanceOf(f.PoolExhaustedError);
+    expect(f.failedEnds).toHaveLength(1);
+    expect(f.repo.get("half-hourly")).toMatchObject({ status: "ready", nextReadyAt: null });
+
+    // Cron boundaries into the ready row stay coalesced.
+    for (const at of ["11:00", "11:30"]) {
+      vi.setSystemTime(new Date(`2026-12-08T${at}:00.000Z`));
+      await f.repo.wakeScheduled("half-hourly", "system:mesh");
+      await f.tick();
+    }
+    // Refreshes while still exhausted start nothing and report nothing new.
+    await f.refresh();
+    await f.refresh();
+    expect(f.runs()).toBe(0);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.failedEnds).toHaveLength(1);
+
+    f.state.exhausted = false;
+    await f.refresh();
+    expect(f.runs()).toBe(1);
+    // The opportunity is spent: further refreshes do not start another run.
+    await f.refresh();
+    expect(f.runs()).toBe(1);
+    f.db.close();
+  });
+
+  it("does not replay when an independent wake started a run first", async () => {
+    const f = await exhaustionFixture();
+    await f.refuseOccurrence();
+    expect(f.runs()).toBe(0);
+
+    // Quota recovers, and an unrelated message reaches the worker before the
+    // next refresh: that run serves the pending occurrence.
+    f.state.exhausted = false;
+    f.mesh.sendMessage(f.worker, "unrelated", "root");
+    await f.tick();
+    await f.tick();
+    expect(f.runs()).toBe(1);
+
+    await f.refresh();
+    await f.refresh();
+    expect(f.runs()).toBe(1);
+    f.db.close();
+  });
+
+  it("does not replay once the refused occurrence is no longer pending", async () => {
+    const f = await exhaustionFixture();
+    // Responsive work that a run which did start was shown and left unhandled.
+    // Pushed without a wake; the unrelated message starts that run.
+    f.inboxStore.entries.push({
+      id: "left-over",
+      actorId: f.worker,
+      source: "mesh:root",
+      deliveredAt: new Date("2026-12-08T10:00:00.000Z"),
+      seenAt: null,
+      handledAt: null,
+      handledNote: null,
+      payload: {
+        type: "mesh.message",
+        messageId: "left-over",
+        fromId: "root",
+        priority: "responsive",
+      },
+    });
+    f.mesh.sendMessage(f.worker, "unrelated", "root");
+    await f.tick();
+    await f.tick();
+    expect(f.runs()).toBe(1);
+
+    await f.refuseOccurrence();
+    expect(f.runs()).toBe(1);
+    expect(f.refusals).toHaveLength(1);
+    // The refused occurrence is handled elsewhere; what the earlier run left stays.
+    const shown = new Set(["left-over"]);
+    for (const entry of f.inboxStore.entries) {
+      if (entry.actorId !== f.worker || entry.handledAt) continue;
+      if (entry.payload.type === "mesh.message") shown.add(entry.id);
+      else entry.handledAt = new Date("2026-12-08T10:31:00.000Z");
+    }
+    expect(
+      f.inboxStore.entries
+        .filter((entry) => entry.actorId === f.worker && !entry.handledAt)
+        .map((entry) => entry.id)
+        .sort()
+    ).toEqual([...shown].sort());
+
+    f.state.exhausted = false;
+    await f.refresh();
+    expect(f.runs()).toBe(1);
+    f.db.close();
+  });
+
+  it("replays an occurrence at most once even if the replay is refused again", async () => {
+    const f = await exhaustionFixture();
+    await f.refuseOccurrence();
+    expect(f.refusals).toHaveLength(1);
+
+    // A replay predicate that disagrees with admission (which still reads every
+    // candidate exhausted) wakes the actor once; that wake is refused again.
+    expect(f.mesh.resumeExhaustedRefusals(() => false)).toEqual([f.worker]);
+    await f.tick();
+    await f.tick();
+    expect(f.refusals).toHaveLength(2);
+    expect(f.failedEnds).toHaveLength(2);
+
+    // The occurrence has had its opportunity: no refusal per tick follows.
+    expect(f.mesh.resumeExhaustedRefusals(() => false)).toEqual([]);
+    f.state.exhausted = false;
+    await f.refresh();
+    expect(f.runs()).toBe(0);
+    expect(f.refusals).toHaveLength(2);
+    f.db.close();
+  });
+});
