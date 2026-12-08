@@ -1,7 +1,7 @@
 // Public-safe review capture for #1244's notification-opened restricted
 // assist transcript. The conversation is synthetic and no API is called.
 // Run: flutter test test/reply_notification_1244_screenshot_test.dart
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/theme.dart';
 import 'package:rusa_dashboard/walkie_controller.dart';

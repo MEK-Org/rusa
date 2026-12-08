@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 import 'package:goals_core/model.dart' show Goal, GoalPath, getDocumentEntry;
 import 'package:goals_core/sync.dart' show DocumentContentsEntry;
 

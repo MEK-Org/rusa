@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 
 /// Exact palette + type from the locked V1.4.0 mockup
 /// (`mockups/dashboard-520/index.html` :root CSS variables). Kept as plain

@@ -15,8 +15,8 @@ RUN apt-get update && apt-get install -y \
     libglu1-mesa \
     && rm -rf /var/lib/apt/lists/*
 
-# Clone Flutter SDK version 3.41.5
-RUN git clone --depth 1 --branch 3.41.5 https://github.com/flutter/flutter.git /usr/local/flutter
+# Clone Flutter SDK version 3.50.2
+RUN git clone --depth 1 --branch 3.50.2 https://github.com/flutter/flutter.git /usr/local/flutter
 ENV PATH="/usr/local/flutter/bin:${PATH}"
 
 # Pre-download development binaries and disable analytics
@@ -31,7 +31,7 @@ COPY third_party/glass_goals_devkit ./third_party/glass_goals_devkit
 
 WORKDIR /app/packages/rusa/flutter_dashboard
 RUN flutter pub get
-RUN flutter build web --release
+RUN flutter build web --release --wasm
 
 # --- Stage 2: Node Runtime ---
 FROM node:24-slim AS runtime
