@@ -6,6 +6,7 @@ import type { ActorRunRepository } from "../db/repositories/actor-run-repository
 import type { RawProviderModelConfig } from "../providers/model-config.js";
 import type { RunResult } from "../providers/types.js";
 import { outputOmittedChars } from "../remote-instances/run-material.js";
+import type { ActorLifecycleListener } from "./actor-lifecycle.js";
 
 /**
  * Project the exact validated tuple selected for a launch into the durable run
@@ -85,5 +86,41 @@ export function createRunAccounting(runs: () => ActorRunRepository): RunAccounti
       return runId;
     },
     activeRunId: (actorId) => activeRunIds.get(actorId),
+  };
+}
+
+/**
+ * The run-ledger lifecycle observer for one actor: it opens the run on
+ * `onStart` and closes it on that run's terminal event.
+ *
+ * A run that never started opened nothing, so its result has nothing to
+ * close. Admission refusing a responsive start because no candidate has quota
+ * ends that way (#1382): the failed result still reaches the failure-routing
+ * observers, but it is not a run outcome here. Only that case is skipped —
+ * a result while some run is open, or for a run that did start, still goes
+ * through {@link RunAccounting.complete}, so a genuine mismatch still throws.
+ */
+export function runAccountingListener(
+  accounting: RunAccounting,
+  actorId: string
+): ActorLifecycleListener {
+  let startedRunId: string | undefined;
+  return {
+    onStart: (event) => {
+      startedRunId = event.runId;
+      accounting.begin(actorId, event.runId, projectActorRunLaunchConfig(event.selected));
+    },
+    onEnd: (event) => {
+      const started = startedRunId === event.runId;
+      if (started) startedRunId = undefined;
+      if (event.terminal.kind === "abandoned") {
+        if (event.terminal.started) {
+          accounting.abandon(actorId, event.runId, event.terminal.reason);
+        }
+        return;
+      }
+      if (!started && accounting.activeRunId(actorId) === undefined) return;
+      accounting.complete(actorId, event.runId, event.terminal.result);
+    },
   };
 }

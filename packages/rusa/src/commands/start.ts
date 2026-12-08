@@ -132,7 +132,11 @@ import {
   RootModelConfigStartupError,
   resolveRootBootModelConfig,
 } from "../actor/root-model-config.js";
-import { createRunAccounting, projectActorRunLaunchConfig } from "../actor/run-accounting.js";
+import {
+  createRunAccounting,
+  projectActorRunLaunchConfig,
+  runAccountingListener,
+} from "../actor/run-accounting.js";
 import {
   type ActiveRunContext,
   type BoundRunContextReader,
@@ -2281,6 +2285,10 @@ async function composeStart(
     candidatePacerFor(lane, model);
     return (modelExhaustedUntilMs.get(modelPacerKey(lane, model)) ?? 0) > nowMs;
   };
+  // One candidate's exhaustion as admission reads it, shared by the gate and
+  // the #1382 replay so both judge eligibility the same way.
+  const isCandidateExhausted = (provider: string, model: string | undefined): boolean =>
+    candidateReportedExhausted(providerThrottleKey(provider, config), model, Date.now());
   // The models each provider's last applied status published a lane for. A
   // model that drops out has retired, whether or not a candidate ever
   // materialized its pacer, so it is logged and raised to root once per
@@ -2391,7 +2399,10 @@ async function composeStart(
       // A deferred or newly-open lane is a processor event, not a request to
       // re-pin every actor. Re-scan the one unclaimed list against the live
       // pacer quotes; claimed starts stay with their existing pacer/limiter
-      // handle and retain normal cancellation semantics.
+      // handle and retain normal cancellation semantics. A responsive start
+      // refused while every candidate was exhausted has left that list, so it
+      // gets its one replay here once a candidate is eligible (#1382).
+      mesh.resumeExhaustedRefusals(isCandidateExhausted);
       admissionQueue.refresh();
       const errors = tick.buckets
         .map((bucket) => `${bucket.key}=${bucket.error.toFixed(1)}`)
@@ -3116,19 +3127,9 @@ async function composeStart(
       onStart: (event) => {
         lastSelected = event.selected;
         mesh.clearSelection(id);
-        const launchConfig = projectActorRunLaunchConfig(event.selected);
-        runAccounting.begin(id, event.runId, launchConfig);
-      },
-      onEnd: (event) => {
-        if (event.terminal.kind === "abandoned") {
-          if (event.terminal.started) {
-            runAccounting.abandon(id, event.runId, event.terminal.reason);
-          }
-          return;
-        }
-        runAccounting.complete(id, event.runId, event.terminal.result);
       },
     });
+    lifecycle.add(runAccountingListener(runAccounting, id));
     lifecycle.add({
       onQueued: (event) => {
         mesh.recordEvent({
@@ -3476,8 +3477,7 @@ async function composeStart(
         threadId: request.threadId,
         enqueueNormal: request.enqueueNormal,
         isHalted: (c) => isProviderHalted(c.provider, c.model),
-        isExhausted: (c) =>
-          candidateReportedExhausted(providerThrottleKey(c.provider, config), c.model, Date.now()),
+        isExhausted: (c) => isCandidateExhausted(c.provider, c.model),
         onResponsivePoolExhausted: () => {
           const skipped: PoolSkippedEntry[] = candidates.map((entry) => ({
             entry: { ...entry },
@@ -4195,6 +4195,7 @@ async function composeStart(
   const resumeAfterHalt = (): string[] => {
     const resumed = mesh.resumeCancelledRuns();
     mesh.reconcileUnseenInbox();
+    mesh.resumeExhaustedRefusals(isCandidateExhausted);
     admissionQueue.refresh();
     return resumed;
   };
