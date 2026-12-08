@@ -18308,8 +18308,8 @@ describe("responsive recovery after pool exhaustion (#1382)", () => {
 
   it("does not replay once the refused occurrence is no longer pending", async () => {
     const f = await exhaustionFixture();
-    // Ordinary work an earlier run left unhandled. Pushed without a wake, so
-    // only a replay could start a run for it.
+    // Responsive work that a run which did start was shown and left unhandled.
+    // Pushed without a wake; the unrelated message starts that run.
     f.inboxStore.entries.push({
       id: "left-over",
       actorId: f.worker,
@@ -18318,20 +18318,60 @@ describe("responsive recovery after pool exhaustion (#1382)", () => {
       seenAt: null,
       handledAt: null,
       handledNote: null,
-      payload: { type: "mesh.message", messageId: "left-over", fromId: "root" },
+      payload: {
+        type: "mesh.message",
+        messageId: "left-over",
+        fromId: "root",
+        priority: "responsive",
+      },
     });
+    f.mesh.sendMessage(f.worker, "unrelated", "root");
+    await f.tick();
+    await f.tick();
+    expect(f.runs()).toBe(1);
+
     await f.refuseOccurrence();
-    expect(f.runs()).toBe(0);
-    // The refused occurrence is handled elsewhere; the leftover stays.
+    expect(f.runs()).toBe(1);
+    expect(f.refusals).toHaveLength(1);
+    // The refused occurrence is handled elsewhere; what the earlier run left stays.
+    const shown = new Set(["left-over"]);
     for (const entry of f.inboxStore.entries) {
-      if (entry.actorId === f.worker && entry.payload.priority === "responsive") {
-        entry.handledAt ??= new Date("2026-12-08T10:31:00.000Z");
-      }
+      if (entry.actorId !== f.worker || entry.handledAt) continue;
+      if (entry.payload.type === "mesh.message") shown.add(entry.id);
+      else entry.handledAt = new Date("2026-12-08T10:31:00.000Z");
     }
+    expect(
+      f.inboxStore.entries
+        .filter((entry) => entry.actorId === f.worker && !entry.handledAt)
+        .map((entry) => entry.id)
+        .sort()
+    ).toEqual([...shown].sort());
 
     f.state.exhausted = false;
     await f.refresh();
+    expect(f.runs()).toBe(1);
+    f.db.close();
+  });
+
+  it("replays an occurrence at most once even if the replay is refused again", async () => {
+    const f = await exhaustionFixture();
+    await f.refuseOccurrence();
+    expect(f.refusals).toHaveLength(1);
+
+    // A replay predicate that disagrees with admission (which still reads every
+    // candidate exhausted) wakes the actor once; that wake is refused again.
+    expect(f.mesh.resumeExhaustedRefusals(() => false)).toEqual([f.worker]);
+    await f.tick();
+    await f.tick();
+    expect(f.refusals).toHaveLength(2);
+    expect(f.failedEnds).toHaveLength(2);
+
+    // The occurrence has had its opportunity: no refusal per tick follows.
+    expect(f.mesh.resumeExhaustedRefusals(() => false)).toEqual([]);
+    f.state.exhausted = false;
+    await f.refresh();
     expect(f.runs()).toBe(0);
+    expect(f.refusals).toHaveLength(2);
     f.db.close();
   });
 });

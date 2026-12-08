@@ -4195,7 +4195,6 @@ async function composeStart(
   const resumeAfterHalt = (): string[] => {
     const resumed = mesh.resumeCancelledRuns();
     mesh.reconcileUnseenInbox();
-    mesh.resumeExhaustedRefusals(isCandidateExhausted);
     admissionQueue.refresh();
     return resumed;
   };

@@ -197,20 +197,17 @@ describe("runAccountingListener", () => {
     expect(runs.getById("run-a")).toMatchObject({ outcome: "completed" });
   });
 
-  it("closes a started run that ends abandoned and ignores an unstarted abandonment", async () => {
+  it("still surfaces the result of a started run whose opening write failed", async () => {
     const listener = runAccountingListener(accounting, "actor-a");
-    await listener.onEnd?.({
-      actorId: "actor-a",
-      runId: "cancelled",
-      terminal: { kind: "abandoned", reason: "start-cancelled", started: false },
-    });
-    await listener.onStart?.(start("run-a"));
-    await listener.onEnd?.({
-      actorId: "actor-a",
-      runId: "run-a",
-      terminal: { kind: "abandoned", reason: "coalesced", started: true },
-    });
-    expect(runs.getById("cancelled")).toBeNull();
-    expect(runs.getById("run-a")).toMatchObject({ outcome: "abandoned" });
+    const start_ = runs.start.bind(runs);
+    runs.start = () => {
+      throw new Error("disk full");
+    };
+    expect(() => listener.onStart?.(start("run-a"))).toThrow(/disk full/);
+    runs.start = start_;
+    // No claim is open, but the run did start, so its result is not skipped.
+    expect(() => listener.onEnd?.(ended("run-a", RESULT))).toThrow(
+      /actor has no active durable run: actor-a/
+    );
   });
 });

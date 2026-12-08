@@ -1053,8 +1053,22 @@ export class ActorMesh {
    * exhausted (#1382), keyed by actor, holding the responsive inbox entries
    * that refused start was for. {@link resumeExhaustedRefusals} replays each
    * one once; any run that starts in the meantime serves it instead.
+   *
+   * The record, rather than waking every idle actor with unhandled responsive
+   * work on each quota refresh, is what keeps a refresh from re-waking actors
+   * that saw responsive entries and deliberately left them unhandled. It is
+   * memory only: after a restart, boot inbox reconciliation dispatches every
+   * actor with unhandled work once, and a refusal of that dispatch records the
+   * occurrence afresh.
    */
   private readonly exhaustedRefusals = new Map<string, readonly string[]>();
+  /**
+   * Per actor, the responsive entries that already had their opportunity in
+   * this process: those unhandled when its latest run started, plus those a
+   * replay has woken it for. A refusal never records these, so each occurrence
+   * gets at most one replay, even if that replay is refused again (#1382).
+   */
+  private readonly responsiveOffered = new Map<string, Set<string>>();
   private readonly reactToChatMessage?: ActorMeshOptions["reactToChatMessage"];
   private readonly grantable: ReadonlySet<string>;
   private readonly customMcpUserIds: ReadonlyMap<string, string>;
@@ -2043,6 +2057,20 @@ export class ActorMesh {
     this.actorsInRun.add(actorId);
     // A run that starts sees the same inbox a replay would have (#1382).
     this.exhaustedRefusals.delete(actorId);
+    try {
+      this.responsiveOffered.set(
+        actorId,
+        new Set(
+          this.unhandledInboxEntries(actorId)
+            .filter((entry) => entry.payload.priority === "responsive")
+            .map((entry) => entry.id)
+        )
+      );
+    } catch (err) {
+      this.log(
+        `responsive entries at run start for ${actorId} could not be read: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
     this.runHeadNet.delete(actorId);
     this.runResponsiveReadyAttention.delete(actorId);
     // A failed read only forgoes the #1359 follow-up; it must not fail a start.
@@ -6090,6 +6118,7 @@ export class ActorMesh {
     this.heldBackRuns.clear();
     this.admittedRuns.clear();
     this.exhaustedRefusals.clear();
+    this.responsiveOffered.clear();
     this.runs.closeAll();
   }
 
@@ -6299,15 +6328,17 @@ export class ActorMesh {
    * Remember a responsive start that admission refused before launch because
    * no candidate had quota (#1382). The refusal is still reported as a failed
    * run; this only keeps the opportunity, tied to the responsive entries
-   * pending at that moment, so a later quota refresh can replay it.
+   * pending at that moment that have not yet had one (see
+   * {@link responsiveOffered}), so a later quota refresh can replay it.
    */
   private recordExhaustedRefusal(actorId: string, error: unknown): void {
     if (!(error instanceof PoolExhaustedError)) return;
     const id = this.resolveThreadId(actorId);
     if (this.actorsInRun.has(id)) return;
     try {
+      const offered = this.responsiveOffered.get(id);
       const pending = this.unhandledInboxEntries(id)
-        .filter((entry) => entry.payload.priority === "responsive")
+        .filter((entry) => entry.payload.priority === "responsive" && !offered?.has(entry.id))
         .map((entry) => entry.id);
       if (pending.length > 0) this.exhaustedRefusals.set(id, pending);
     } catch (err) {
@@ -6319,7 +6350,7 @@ export class ActorMesh {
 
   /**
    * Replay, once, each responsive start that a pool-exhaustion refusal turned
-   * away (#1382). Call after quota or halt state changes. An actor is woken
+   * away (#1382). Call after each quota refresh. An actor is woken
    * only while at least one entry its refused start was for is still
    * unhandled and at least one candidate in its pool is neither halted nor
    * `isExhausted`; while its whole pool stays exhausted the opportunity is
@@ -6332,6 +6363,7 @@ export class ActorMesh {
       const record = this.actors.get(id);
       if (!record || record.status !== "active" || !this.runs.isLive(id)) {
         this.exhaustedRefusals.delete(id);
+        this.responsiveOffered.delete(id);
         continue;
       }
       let pending: boolean;
@@ -6353,6 +6385,9 @@ export class ActorMesh {
       );
       if (!eligible) continue;
       this.exhaustedRefusals.delete(id);
+      const offered = this.responsiveOffered.get(id) ?? new Set<string>();
+      for (const entryId of entryIds) offered.add(entryId);
+      this.responsiveOffered.set(id, offered);
       this.wake(id, "exhausted refusal replay");
       resumed.push(id);
     }
