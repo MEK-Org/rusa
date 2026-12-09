@@ -1,7 +1,16 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import {
+  FollowerUpdateReconciler,
+  type ReconcilerHub,
+} from "../remote-instances/follower-update-reconciler.js";
+import { FollowerUpdateTriggerStore } from "../remote-instances/follower-update-trigger-store.js";
+import type { FollowerUpdateStatus } from "../remote-instances/protocol.js";
 import { MaintenanceShutdownCoordinator } from "../update/maintenance-shutdown.js";
 import type {
   BuildSeam,
@@ -12,8 +21,10 @@ import type {
 } from "../update/orchestrator.js";
 import {
   createUpdateMcpServer,
+  type FollowerUpdateDeps,
   runCancelShutdownTool,
   runShutdownTool,
+  runUpdateFollowerTool,
   runUpdateTool,
   UPDATE_MCP_NAME,
   type UpdateToolDeps,
@@ -77,6 +88,7 @@ function createTestToolDeps(opts?: {
   granted?: string;
   drain?: DrainSeam;
   exit?: (code: number) => void;
+  followerUpdate?: FollowerUpdateDeps;
 }) {
   const { deps, touched } = trackingDeps();
   if (opts?.drain) deps.drain = opts.drain;
@@ -90,6 +102,7 @@ function createTestToolDeps(opts?: {
     deps,
     hasCapability: opts?.granted !== undefined ? holderOnly(opts.granted) : () => false,
     maintenanceShutdown,
+    followerUpdate: opts?.followerUpdate,
   };
   return { toolDeps, deps, touched, maintenanceShutdown };
 }
@@ -246,6 +259,7 @@ describe("runShutdownTool & runCancelShutdownTool (#1225)", () => {
       expect(toolNames).toContain("update");
       expect(toolNames).toContain("shutdown");
       expect(toolNames).toContain("cancel_shutdown");
+      expect(toolNames).toContain("update_follower");
 
       // Verify shutdown tool schema and invocation wiring with omitted timeout_seconds (defaults to 300)
       const shutdownDefaultRes = (await client.callTool({
@@ -283,6 +297,210 @@ describe("runShutdownTool & runCancelShutdownTool (#1225)", () => {
       const shutdownText = (shutdownRes.content[0] as { text: string }).text;
       expect(shutdownText).toContain("Graceful shutdown initiated");
       expect(shutdownText).toContain("45s timeout");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
+describe("runUpdateFollowerTool (#1389)", () => {
+  const targetSha = "a".repeat(40);
+  const oldSha = "b".repeat(40);
+
+  it("REFUSES a caller without the 'update' capability before any side effect", () => {
+    const getActiveTrigger = vi.fn(() => ({ targetSha, branch: "master" }));
+    const updateFollower = vi.fn<FollowerUpdateDeps["updateFollower"]>();
+    const { toolDeps } = createTestToolDeps({
+      granted: "root",
+      followerUpdate: { getActiveTrigger, updateFollower },
+    });
+
+    const outcome = runUpdateFollowerTool(toolDeps, "worker-1", "mac-mini");
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.message).toMatch(/requires the 'update' capability/);
+    expect(getActiveTrigger).not.toHaveBeenCalled();
+    expect(updateFollower).not.toHaveBeenCalled();
+  });
+
+  it("dispatches exactly one update to the named follower at the active trigger's target", () => {
+    const expectedStatus: FollowerUpdateStatus = {
+      updateId: "upd-1",
+      status: "pending",
+      newSha: targetSha,
+      timestamp: "2026-12-09T13:00:00.000Z",
+    };
+    const updateFollower = vi.fn<FollowerUpdateDeps["updateFollower"]>(() => expectedStatus);
+    const { toolDeps } = createTestToolDeps({
+      granted: "root",
+      followerUpdate: {
+        getActiveTrigger: () => ({ targetSha, branch: "master" }),
+        updateFollower,
+      },
+    });
+
+    const outcome = runUpdateFollowerTool(toolDeps, "root", "mac-mini");
+
+    expect(outcome.ok).toBe(true);
+    expect(outcome.followerId).toBe("mac-mini");
+    expect(outcome.updateStatus).toEqual(expectedStatus);
+    expect(updateFollower).toHaveBeenCalledTimes(1);
+    expect(updateFollower).toHaveBeenCalledWith("mac-mini", { targetSha, branch: "master" });
+  });
+
+  it("retries a follower with a recorded prior failure and records its success through the reconciler", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rusa-update-follower-test-"));
+    try {
+      const store = new FollowerUpdateTriggerStore(join(dir, "follower-update-trigger.json"));
+      store.createTrigger({ targetSha, branch: "master" });
+      store.recordFailure("mac-mini", targetSha, "toolchain mismatch");
+      expect(store.hasFailed("mac-mini", targetSha)).toBe(true);
+
+      const registerCbs: Array<
+        (f: { id: string; commitSha?: string; generation?: string }) => void
+      > = [];
+      const statusCbs: Array<(followerId: string, status: FollowerUpdateStatus) => void> = [];
+      const updateFollower = vi.fn<ReconcilerHub["updateFollower"]>((_id, opts) => ({
+        updateId: "upd-retry-1",
+        status: "pending",
+        newSha: opts?.targetSha,
+        timestamp: "2026-12-09T13:00:00.000Z",
+      }));
+      const hub: ReconcilerHub = {
+        list: () => [
+          { id: "mac-mini", commitSha: oldSha } as ReturnType<ReconcilerHub["list"]>[number],
+        ],
+        updateFollower,
+        onRegister: (cb) => {
+          registerCbs.push(cb);
+          return () => {};
+        },
+        onUpdateStatus: (cb) => {
+          statusCbs.push(cb);
+          return () => {};
+        },
+      };
+
+      const reconciler = new FollowerUpdateReconciler(store, hub);
+      reconciler.arm();
+      // Automatic reconciliation skips the follower due to prior failure
+      expect(updateFollower).not.toHaveBeenCalled();
+
+      const { toolDeps } = createTestToolDeps({
+        granted: "root",
+        followerUpdate: {
+          getActiveTrigger: () => store.getActiveTrigger(),
+          updateFollower: (id, opts) => hub.updateFollower(id, opts),
+        },
+      });
+
+      // Manual retry via update_follower dispatches the update
+      const outcome = runUpdateFollowerTool(toolDeps, "root", "mac-mini");
+      expect(outcome.ok).toBe(true);
+      expect(updateFollower).toHaveBeenCalledTimes(1);
+      expect(updateFollower).toHaveBeenCalledWith("mac-mini", { targetSha, branch: "master" });
+
+      // When the follower reports already_current (or re-registers on targetSha), reconciler records success
+      for (const cb of statusCbs) {
+        cb("mac-mini", {
+          updateId: "upd-retry-1",
+          status: "already_current",
+          newSha: targetSha,
+          timestamp: "2026-12-09T13:01:00.000Z",
+        });
+      }
+      expect(store.hasSucceeded("mac-mini", targetSha)).toBe(true);
+      expect(store.hasFailed("mac-mini", targetSha)).toBe(false);
+
+      // Also verify re-registration on targetSha stays current
+      for (const cb of registerCbs) {
+        cb({ id: "mac-mini", commitSha: targetSha, generation: "gen-2" });
+      }
+      expect(store.hasSucceeded("mac-mini", targetSha)).toBe(true);
+      reconciler.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a clear error when there is no active trigger", () => {
+    const updateFollower = vi.fn<FollowerUpdateDeps["updateFollower"]>();
+    const { toolDeps } = createTestToolDeps({
+      granted: "root",
+      followerUpdate: {
+        getActiveTrigger: () => null,
+        updateFollower,
+      },
+    });
+
+    const outcome = runUpdateFollowerTool(toolDeps, "root", "mac-mini");
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.message).toMatch(/no active follower update trigger/i);
+    expect(updateFollower).not.toHaveBeenCalled();
+  });
+
+  it("returns a clear error for an unknown or disconnected follower", () => {
+    const { toolDeps } = createTestToolDeps({
+      granted: "root",
+      followerUpdate: {
+        getActiveTrigger: () => ({ targetSha, branch: "master" }),
+        updateFollower: (id) => {
+          throw new Error(`Follower '${id}' is not connected`);
+        },
+      },
+    });
+
+    const outcome = runUpdateFollowerTool(toolDeps, "root", "ghost-follower");
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.message).toContain("Follower 'ghost-follower' is not connected");
+  });
+
+  it("returns a clear error when follower gateway is not enabled", () => {
+    const { toolDeps } = createTestToolDeps({ granted: "root" });
+
+    const outcome = runUpdateFollowerTool(toolDeps, "root", "mac-mini");
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.message).toMatch(/follower gateway is not enabled/i);
+  });
+
+  it("wires update_follower through createUpdateMcpServer", async () => {
+    const expectedStatus: FollowerUpdateStatus = {
+      updateId: "upd-mcp-1",
+      status: "pending",
+      newSha: targetSha,
+      timestamp: "2026-12-09T13:00:00.000Z",
+    };
+    const updateFollower = vi.fn<FollowerUpdateDeps["updateFollower"]>(() => expectedStatus);
+    const { toolDeps } = createTestToolDeps({
+      granted: "root",
+      followerUpdate: {
+        getActiveTrigger: () => ({ targetSha, branch: "master" }),
+        updateFollower,
+      },
+    });
+    const server = createUpdateMcpServer(toolDeps, "root");
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    await client.connect(clientTransport);
+
+    try {
+      const res = (await client.callTool({
+        name: "update_follower",
+        arguments: { follower_id: "mac-mini" },
+      })) as CallToolResult;
+      expect(res.isError).toBeFalsy();
+      const parsed = JSON.parse((res.content[0] as { text: string }).text);
+      expect(parsed).toEqual({
+        ok: true,
+        followerId: "mac-mini",
+        updateStatus: expectedStatus,
+      });
+      expect(updateFollower).toHaveBeenCalledWith("mac-mini", { targetSha, branch: "master" });
     } finally {
       await client.close();
       await server.close();

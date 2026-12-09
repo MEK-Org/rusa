@@ -2701,6 +2701,15 @@ async function composeStart(
       plan: { branch: deployBranch, drainTimeoutMs: UPDATE_DRAIN_TIMEOUT_MS },
       hasCapability: (actorId, capability) => mesh.hasActiveCapability(actorId, capability),
       maintenanceShutdown,
+      followerUpdate: followerHub
+        ? {
+            getActiveTrigger: () => followerTriggerStore.getActiveTrigger(),
+            updateFollower: (followerId, opts) => {
+              if (!followerHub) throw new Error("Follower gateway not enabled");
+              return followerHub.updateFollower(followerId, opts);
+            },
+          }
+        : undefined,
       deps: {
         git: new GitRunner(repoRoot),
         build: restoringReadsOnRollback(
