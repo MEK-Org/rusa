@@ -89,6 +89,14 @@ export interface ActorOptions {
   modelConfig: RawProviderModelConfig[];
   /** Resolve one declared candidate into the coding provider that will run it. */
   resolveProvider: (config: RawProviderModelConfig) => CodingProvider;
+  /**
+   * Cheap resolvability probe for one pool entry — catalog/shape validation
+   * only, never provider construction (#1394). When set, the pre-gate pool
+   * filter drops entries this probe rejects; when absent every entry is
+   * assumed resolvable, because probing by construction would build (and
+   * discard) a provider per entry per run.
+   */
+  validatePoolEntry?: (entry: RawProviderModelConfig) => void;
   /** MCP servers attached as this actor's tools. */
   mcpServers: McpServerSpec[];
   /**
@@ -1080,17 +1088,21 @@ export class Actor {
    * holding an active execution slot.
    */
   /**
-   * Filter out pool entries that currently fail provider resolution (#1394),
+   * Filter out pool entries that currently fail provider validation (#1394),
    * falling back to the full pool when zero entries resolve so the run still
-   * fails through the standard failed-run path.
+   * fails through the standard failed-run path. Probing goes through the
+   * validation-only {@link ActorOptions.validatePoolEntry} hook: resolving a
+   * provider just to probe it would construct (and discard) one provider per
+   * entry per run, so without the hook every entry is assumed resolvable.
    */
   private resolvableModelPool(): RawProviderModelConfig[] {
-    if (this.opts.recoverFailedRuns || this.opts.modelConfig.length <= 1) {
+    const validate = this.opts.validatePoolEntry;
+    if (!validate || this.opts.recoverFailedRuns || this.opts.modelConfig.length <= 1) {
       return this.opts.modelConfig;
     }
     const resolvable = this.opts.modelConfig.filter((entry) => {
       try {
-        this.opts.resolveProvider(entry);
+        validate(entry);
         return true;
       } catch {
         return false;

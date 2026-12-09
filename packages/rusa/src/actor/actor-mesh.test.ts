@@ -2296,6 +2296,13 @@ describe("ActorMesh", () => {
           cwd: `/tmp/${ctx.record.id}`,
           modelConfig: [...(ctx.record.modelConfig ?? pool)],
           resolveProvider: resolvePoolEntry,
+          // Validation-only probe driving the pre-gate resolvability filter,
+          // wired the way start.ts wires validateProviderSelection.
+          validatePoolEntry: (entry) => {
+            if (catalogRejectsTerra && entry.model === "gpt-6.1-terra") {
+              throw new Error('rejected "gpt-6.1-terra"');
+            }
+          },
           mcpServers: [],
           loadSessionId: () => undefined,
           saveSessionId: () => {},

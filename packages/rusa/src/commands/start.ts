@@ -293,6 +293,7 @@ import {
   validateModelConfigPoolWithWarnings,
 } from "../providers/model-config.js";
 import { refreshConfiguredProviderModelCatalogs } from "../providers/model-scrape.js";
+import { validateProviderSelection } from "../providers/provider-selection.js";
 import {
   providerCapabilityName,
   providerThrottleKey,
@@ -3843,6 +3844,12 @@ async function composeStart(
           modelConfig: [...modelConfigPool],
           resolveProvider: (selected) =>
             resolveProvider(config, selected.provider, selected.model, selected.effort),
+          // Validation-only probe for the pre-gate resolvability filter
+          // (#1394): same catalog boundary as resolveProvider, without
+          // constructing a provider per pool entry per run.
+          validatePoolEntry: (entry) => {
+            validateProviderSelection(config, entry.provider, entry.model, entry.effort);
+          },
           mcpServers: workerMcp,
           prepareRunMcp: (runId) => prepareRunMcp(runId),
           // E2E preserves the external-driver transport for the harness's
