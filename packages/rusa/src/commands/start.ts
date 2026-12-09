@@ -76,7 +76,6 @@ import {
   type FailureSinkDeps,
   formatProviderLabel,
   routeRunFailure,
-  routeSpawnFailure,
 } from "../actor/failure-sink.js";
 import { GracefulShutdown } from "../actor/graceful-shutdown.js";
 import {
@@ -3290,7 +3289,19 @@ async function composeStart(
       // and this call expands that declaration alongside every other spawn path.
       return validateModelConfigPool(config, resolveModelClasses(modelClasses, req.modelConfig), {
         portable: req.context?.type === "portable",
+        allowPartial: true,
       });
+    },
+    modelPoolWarnings: (pool) => {
+      const warnings: string[] = [];
+      for (const candidate of pool) {
+        try {
+          resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
+        } catch (err) {
+          warnings.push(err instanceof Error ? err.message : String(err));
+        }
+      }
+      return warnings;
     },
     validateModel: (record, modelConfig) => {
       // Resolve before filling: fillModelConfigFromCurrent walks tuples, and a
@@ -3301,21 +3312,6 @@ async function composeStart(
       return validateModelConfigPool(config, filled, {
         portable: effectiveContext?.type === "portable",
       });
-    },
-    validateActiveModelPool: (_record, pool) => {
-      if (pool.length === 0) return undefined;
-      const errors: string[] = [];
-      let resolvableCount = 0;
-      for (const candidate of pool) {
-        try {
-          resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
-          resolvableCount++;
-        } catch (err) {
-          errors.push(err instanceof Error ? err.message : String(err));
-        }
-      }
-      if (resolvableCount > 0) return undefined;
-      return `declared modelConfig [${describeModelConfigPool(pool)}] could not be resolved: ${errors.join("; ")}`;
     },
     validateContext: (record, context) => {
       assertSpawnContextSupported({ context });
@@ -3658,65 +3654,13 @@ async function composeStart(
       // resolves again the dispatch boundary hands it the real pool (#626). Report
       // it here so a restart surfaces the broken binding without waiting for a wake.
       mesh.reportModelClassFailure(id);
+      // Spawn-time pool validation runs before actor creation in `validateSpawn`.
+      // Existing actors are never retired at boot over model resolution (#1394):
+      // partial-bad pools run on resolvable entries, and all-bad pools fail at
+      // the next run through the standard failed-run report to the parent.
       const modelConfigPool: readonly RawProviderModelConfig[] =
         rec.modelConfig ??
         (rootBootModelConfig ? [rootBootModelConfig.modelConfig[0] as ProviderModelConfig] : []);
-      const failedPoolEntries: Array<{ entry: RawProviderModelConfig; reason: string }> = [];
-      let resolvablePoolCount = 0;
-      for (const candidate of modelConfigPool) {
-        try {
-          resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
-          resolvablePoolCount++;
-        } catch (err) {
-          failedPoolEntries.push({
-            entry: candidate,
-            reason: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-      if (modelConfigPool.length > 0 && resolvablePoolCount === 0) {
-        const reasons = failedPoolEntries.map((f) => f.reason).join("; ");
-        const poolResolutionError = `declared modelConfig [${describeModelConfigPool(modelConfigPool)}] could not be resolved: ${reasons}`;
-        if (ctx.rehydrating) {
-          // Rehydrating an existing active actor when no pool entry resolves
-          // must not retire it (#1394). Leave it active so scheduled messages
-          // survive the boot, report the failure to its parent, and reuse the
-          // #626 pre-run gate to refuse runs until an entry resolves again.
-          const errorMsg = `worker ${id} rehydration deferred: ${poolResolutionError}`;
-          console.error(`[mesh] ${errorMsg}`);
-          mesh.reportModelClassFailure(id, poolResolutionError);
-          routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
-        } else {
-          const errorMsg = `worker ${id} spawn failed: ${poolResolutionError}`;
-          console.error(`[mesh] ${errorMsg}`);
-
-          teardownActorMcp(id);
-          actors.patch(id, { status: "retired" });
-
-          mesh.recordEvent({
-            kind: "run_end",
-            actorId: id,
-            success: false,
-            detail: "spawn failed",
-            body: errorMsg,
-          });
-
-          routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
-          throw new Error(errorMsg);
-        }
-      } else if (failedPoolEntries.length > 0) {
-        // Partial failure: at least one pool entry resolves, so both spawn and
-        // rehydration succeed (#1394). Keep the stored pool intact so skipped
-        // entries recover on catalog refresh without a restart, and send a
-        // non-fatal warning to the parent.
-        const skippedDesc = failedPoolEntries
-          .map((f) => `${describeModelConfigPool([f.entry])} (${f.reason})`)
-          .join("; ");
-        const phase = ctx.rehydrating ? "rehydration" : "spawn";
-        const warningMsg = `worker ${id} ${phase} warning: skipped unresolvable modelConfig entries [${skippedDesc}]; continuing with remaining resolvable pool entries`;
-        console.warn(`[mesh] ${warningMsg}`);
-        routeSpawnFailure(failureSink, id, rec.parentId, warningMsg);
-      }
 
       try {
         const inboxUrl = mcpHttp.addServer(`${id}:${INBOX_MCP_NAME}`, () =>

@@ -2149,7 +2149,7 @@ describe("ActorMesh", () => {
     );
   });
 
-  it("rehydrating an active actor with all-bad pool keeps it active, preserves scheduled messages, refuses runs, and recovers in-process when the catalog recovers (#1394)", () => {
+  it("all-bad spawn rejects without creating an actor; partial-bad spawn succeeds with warnings; all-bad rehydration stays active, fails via standard run error, and recovers in-process (#1394)", async () => {
     const registry = new InMemoryActorRepository();
     const rootRecord: ActorRecord = {
       id: "root",
@@ -2188,98 +2188,127 @@ describe("ActorMesh", () => {
       ],
     };
 
-    // Catalog initially rejects gpt-6.1-terra.
     let catalogRejectsTerra = true;
-    const boot1Events: MeshEventInput[] = [];
-    const boot1RehydratingFlags: boolean[] = [];
-    const boot1Runs = vi.fn();
-    const boot1Mesh = new ActorMesh({
+    const providerRuns: string[] = [];
+    const runEnds: Array<{ actorId: string; success: boolean; error?: string }> = [];
+    const fakeProvider = {
+      name: "codex",
+      run: async () => {
+        providerRuns.push("ran");
+        return {
+          output: "ok",
+          success: true,
+          exitCode: 0,
+        };
+      },
+    };
+
+    const mesh = new ActorMesh({
       actors: registry,
       rootId: "root",
       scheduledMessages,
-      events: (e) => boot1Events.push(e),
-      validateActiveModelPool: (_rec, pool) => {
-        if (pool.length === 0) return undefined;
-        const resolvable = pool.filter(
-          (p) => !(catalogRejectsTerra && p.model === "gpt-6.1-terra")
+      validateSpawn: (req) => {
+        const list = Array.isArray(req.modelConfig)
+          ? req.modelConfig
+          : req.modelConfig
+            ? [req.modelConfig]
+            : [];
+        const resolved = list.map((e) =>
+          typeof e === "string"
+            ? { provider: "codex", model: e }
+            : { provider: e.provider, model: e.model ?? "", effort: e.effort }
         );
-        return resolvable.length > 0
-          ? undefined
-          : 'declared modelConfig could not be resolved: rejected "gpt-6.1-terra"';
+        const validCount = resolved.filter(
+          (e) => !(catalogRejectsTerra && e.model === "gpt-6.1-terra")
+        ).length;
+        if (resolved.length > 0 && validCount === 0) {
+          throw new Error('rejected "gpt-6.1-terra"');
+        }
+        return resolved;
       },
-      createActor: (ctx) => {
-        boot1RehydratingFlags.push(ctx.rehydrating === true);
-        return {
+      modelPoolWarnings: (pool) =>
+        pool
+          .filter((e) => catalogRejectsTerra && e.model === "gpt-6.1-terra")
+          .map((e) => `rejected "${e.model}"`),
+      createActor: (ctx) =>
+        new Actor({
           id: ctx.record.id,
-          enqueue: () => {
-            if (ctx.beforeRun({ mode: "normal" })) boot1Runs();
+          cwd: `/tmp/${ctx.record.id}`,
+          modelConfig: [
+            ...(ctx.record.modelConfig ?? [{ provider: "claude", model: "claude-opus-5-5" }]),
+          ],
+          resolveProvider: (entry) => {
+            if (catalogRejectsTerra && entry.model === "gpt-6.1-terra") {
+              throw new Error('rejected "gpt-6.1-terra"');
+            }
+            return fakeProvider;
           },
-          close: () => {},
-        };
+          mcpServers: [],
+          loadSessionId: () => undefined,
+          saveSessionId: () => {},
+          buildPrompt: () => "go",
+          debounceMs: 0,
+          lifecycle: ctx.lifecycle,
+        }),
+    });
+
+    mesh.lifecycleFor("worker-1").add({
+      onEnd: (event) => {
+        if (event.terminal.kind === "result") {
+          runEnds.push({
+            actorId: event.actorId,
+            success: event.terminal.result.success,
+            error: event.terminal.result.output,
+          });
+        }
       },
     });
 
-    boot1Mesh.rehydrateAll();
-    boot1Mesh.reconcilePendingDeliveries();
+    mesh.rehydrateAll();
+    mesh.reconcilePendingDeliveries();
 
-    // Actor remains active and scheduled message survives boot.
-    expect(boot1RehydratingFlags).toEqual([true, true]);
+    // Case 3: Existing actor with all-bad pool stays active; scheduled messages survive.
     expect(registry.get("worker-1")?.status).toBe("active");
     expect(cancelled).toEqual([]);
 
-    // Pre-run gate refuses runs and emits coalesced actor_model_class_unresolved.
-    expect(boot1Mesh.prepareRun("worker-1")).toBe(false);
-    expect(boot1Mesh.prepareRun("worker-1")).toBe(false);
-    expect(boot1Runs).not.toHaveBeenCalled();
-    expect(
-      boot1Events.filter(
-        (e) => e.kind === "actor_model_class_unresolved" && e.actorId === "worker-1"
-      )
-    ).toHaveLength(1);
+    // Next run fails through standard failed-run path (reported via onRunEnd / parent).
+    mesh.sendMessage("worker-1", "wake", "root");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(providerRuns).toHaveLength(0);
+    expect(runEnds).toHaveLength(1);
+    expect(runEnds[0]).toMatchObject({ actorId: "worker-1", success: false });
+    expect(runEnds[0]?.error).toMatch(/gpt-6\.1-terra/);
+    expect(registry.get("worker-1")?.status).toBe("active");
 
-    // Same-process catalog recovery: actor runs immediately without a restart.
-    catalogRejectsTerra = false;
-    expect(boot1Mesh.prepareRun("worker-1")).toBe(true);
-    expect(boot1Mesh.modelPoolError("worker-1")).toBeUndefined();
-
-    // Fresh spawn with an all-bad pool still fails and retires the record.
-    const spawnFlags: boolean[] = [];
-    const spawnMesh = new ActorMesh({
-      actors: registry,
-      rootId: "root",
-      createActor: (ctx) => {
-        spawnFlags.push(ctx.rehydrating === true);
-        throw new Error('rejected "gpt-6.1-terra"');
-      },
-    });
+    // Case 1: Fresh spawn with all-bad pool is rejected and no actor is created.
     expect(() =>
-      spawnMesh.spawn({
+      mesh.spawn({
         charter: "fresh bad worker",
         parentId: "root",
         modelConfig: [{ provider: "codex", model: "gpt-6.1-terra" }],
       })
     ).toThrow(/gpt-6\.1-terra/);
-    expect(spawnFlags).toEqual([false]);
-    const freshRecords = registry.list().filter((r) => r.charter === "fresh bad worker");
-    expect(freshRecords).toHaveLength(1);
-    expect(freshRecords[0]?.status).toBe("retired");
+    expect(registry.list().filter((r) => r.charter === "fresh bad worker")).toHaveLength(0);
 
-    // Second boot with a corrected catalog also runs normally.
-    const boot2Mesh = new ActorMesh({
-      actors: registry,
-      rootId: "root",
-      scheduledMessages,
-      validateActiveModelPool: () => undefined,
-      createActor: (ctx) => ({
-        id: ctx.record.id,
-        enqueue: () => {},
-        close: () => {},
-      }),
+    // Case 2: Fresh spawn with partial-bad pool succeeds and exposes warnings for the bad entry.
+    const partialId = mesh.spawn({
+      charter: "partial bad worker",
+      parentId: "root",
+      context: { type: "portable" },
+      modelConfig: [
+        { provider: "codex", model: "gpt-6.1-terra" },
+        { provider: "claude", model: "claude-opus-5-5" },
+      ],
     });
-    boot2Mesh.rehydrateAll();
-    expect(registry.get("worker-1")?.status).toBe("active");
-    expect(boot2Mesh.modelPoolError("worker-1")).toBeUndefined();
-    expect(boot2Mesh.prepareRun("worker-1")).toBe(true);
+    expect(registry.get(partialId)?.status).toBe("active");
+    expect(mesh.getModelPoolWarnings(partialId)).toEqual(['rejected "gpt-6.1-terra"']);
+
+    // Same-process catalog recovery: worker-1 runs normally without a restart.
+    catalogRejectsTerra = false;
+    mesh.sendMessage("worker-1", "retry", "root");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(providerRuns).toHaveLength(1);
+    expect(runEnds[1]).toMatchObject({ actorId: "worker-1", success: true });
   });
 
   it("one bad pin among good ones runs on a good entry and recovers in-process when the catalog refreshes (#1394)", async () => {
@@ -2303,18 +2332,6 @@ describe("ActorMesh", () => {
     };
 
     const { mesh, registry, tick } = setup({
-      validateActiveModelPool: (_rec, candidates) => {
-        if (candidates.length === 0) return undefined;
-        const ok = candidates.some((c) => {
-          try {
-            resolvePoolEntry(c);
-            return true;
-          } catch {
-            return false;
-          }
-        });
-        return ok ? undefined : "no pool entry resolves";
-      },
       createActor: (ctx) =>
         new Actor({
           id: ctx.record.id,

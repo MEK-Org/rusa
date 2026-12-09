@@ -227,7 +227,7 @@ export function fillModelConfigFromCurrent(
 export function validateModelConfigPool(
   config: RusaConfig,
   input: ModelConfigInput,
-  opts: { portable: boolean }
+  opts: { portable: boolean; allowPartial?: boolean }
 ): ProviderModelConfig[] {
   const concrete = assertConcreteModelConfig(input);
   const list = Array.isArray(concrete) ? concrete : [concrete];
@@ -246,7 +246,9 @@ export function validateModelConfigPool(
   }
 
   const seen = new Set<string>();
-  return list.map((entry) => {
+  const selectionErrors: string[] = [];
+  let resolvableCount = 0;
+  const validated = list.map((entry) => {
     const providerName = entry.provider?.trim();
     if (!providerName) {
       throw new Error("modelConfig entry is missing a provider");
@@ -263,7 +265,26 @@ export function validateModelConfigPool(
     if (providerCapabilityName(providerName, config) === "pi" && !opts.portable) {
       throw new Error("OpenRouter requires portable context");
     }
-    const selection = validateProviderSelection(config, providerName, requestedModel, entry.effort);
+    let selection: ReturnType<typeof validateProviderSelection>;
+    try {
+      selection = validateProviderSelection(config, providerName, requestedModel, entry.effort);
+      resolvableCount++;
+    } catch (err) {
+      if (!opts.allowPartial) throw err;
+      selectionErrors.push(err instanceof Error ? err.message : String(err));
+      const fallbackIdentity = JSON.stringify([
+        providerThrottleKey(providerName, config),
+        requestedModel,
+        entry.effort ?? "",
+      ]);
+      if (seen.has(fallbackIdentity)) {
+        throw new Error(
+          `modelConfig has a duplicate entry: provider "${providerName}" model "${requestedModel}"${entry.effort ? ` effort "${entry.effort}"` : ""}`
+        );
+      }
+      seen.add(fallbackIdentity);
+      return { provider: providerName, model: requestedModel, effort: entry.effort };
+    }
     const identity = JSON.stringify([
       providerThrottleKey(providerName, config),
       selection.model ?? "",
@@ -282,4 +303,8 @@ export function validateModelConfigPool(
     }
     return { provider: providerName, model: selection.model, effort: selection.effort };
   });
+  if (opts.allowPartial && resolvableCount === 0) {
+    throw new Error(selectionErrors.join("; "));
+  }
+  return validated;
 }

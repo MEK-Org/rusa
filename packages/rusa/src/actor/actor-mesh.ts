@@ -570,8 +570,6 @@ export interface MechanicalInboxForensics {
 /** What the mesh hands the factory to build a live {@link Actor} for a record. */
 export interface ActorFactoryContext {
   executionTarget?: string;
-  /** True when constructing an existing active actor during boot rehydration. */
-  readonly rehydrating?: boolean;
   /** The record at spawn time. Use {@link getRecord} for the *current* state. */
   record: ActorRecord;
   /** Read the live record (charter + handles can change between wakes). */
@@ -643,14 +641,10 @@ interface ActorMeshBaseOptions {
    */
   validateModel?: (record: ActorRecord, modelConfig: ModelConfigInput) => ProviderModelConfig[];
   /**
-   * Synchronous check of an active actor's resolved model pool at the pre-run
-   * gate. Returns an error message when any entry cannot be resolved against
-   * the current provider catalog, or `undefined` when all entries resolve.
+   * Optional per-entry diagnostic check for a model pool, returning error
+   * messages for any entries that do not currently resolve (#1394).
    */
-  validateActiveModelPool?: (
-    record: ActorRecord,
-    pool: readonly RawProviderModelConfig[]
-  ) => string | undefined;
+  modelPoolWarnings?: (pool: readonly RawProviderModelConfig[]) => string[];
   /**
    * Synchronous validator before staging or applying an actor's context mode change.
    */
@@ -976,12 +970,8 @@ export class ActorMesh {
     record: ActorRecord,
     modelConfig: ModelConfigInput
   ) => ProviderModelConfig[];
-  private readonly validateActiveModelPool?: (
-    record: ActorRecord,
-    pool: readonly RawProviderModelConfig[]
-  ) => string | undefined;
+  private readonly modelPoolWarningsFn?: (pool: readonly RawProviderModelConfig[]) => string[];
   private readonly validateContext?: (record: ActorRecord, context: ContextConfig) => void;
-  private rehydratingActorId: string | undefined;
   /** The execution coordinator: live actors, construction, dispatch, admission. */
   private readonly runs: RunManager;
   private readonly isHalted: (provider?: string, model?: string) => boolean;
@@ -1195,7 +1185,7 @@ export class ActorMesh {
     this.validateSpawn = opts.validateSpawn;
     this.supportsExecutionTarget = opts.supportsExecutionTarget;
     this.validateModel = opts.validateModel;
-    this.validateActiveModelPool = opts.validateActiveModelPool;
+    this.modelPoolWarningsFn = opts.modelPoolWarnings;
     this.validateContext = opts.validateContext;
     this.grants = opts.capabilityGrants ?? new InMemoryCapabilityGrantStore();
     this.experiments = opts.experimentEnrollments ?? new InMemoryExperimentEnrollmentStore();
@@ -1537,7 +1527,6 @@ export class ActorMesh {
   rehydrate(record: ActorRecord): void {
     if (this.runs.isLive(record.id)) return; // already live (e.g. the adopted root)
     if (record.status !== "active") return; // don't revive retired threads
-    this.rehydratingActorId = record.id;
     try {
       const actor = this.runs.instantiate(record);
       this.actorRuntimeStateChanged(record.id, this.runtimeStateOf(actor));
@@ -1546,8 +1535,6 @@ export class ActorMesh {
       this.log(
         `rehydrate(${record.id}) failed, skipping: ${err instanceof Error ? err.message : String(err)}`
       );
-    } finally {
-      this.rehydratingActorId = undefined;
     }
   }
 
@@ -5958,16 +5945,14 @@ export class ActorMesh {
   }
 
   /**
-   * Pure read of whether an active actor's resolved model pool currently fails
-   * provider/catalog validation.
+   * Return per-entry resolution warnings for an actor's declared model pool,
+   * used to surface non-fatal partial-pool errors on spawn (#1394).
    */
-  modelPoolError(id: string): string | undefined {
-    if (!this.validateActiveModelPool) return undefined;
-    const rec = this.actors.get(id);
-    if (!rec) return undefined;
+  getModelPoolWarnings(id: string): string[] {
+    if (!this.modelPoolWarningsFn) return [];
     const pool = this.launchModelConfig(id);
-    if (!pool || pool.length === 0) return undefined;
-    return this.validateActiveModelPool(rec, pool);
+    if (!pool || pool.length === 0) return [];
+    return this.modelPoolWarningsFn(pool);
   }
 
   /** Record a coalesced visible failure at a boot or dispatch refusal site. */
@@ -6319,11 +6304,6 @@ export class ActorMesh {
       this.reportModelClassFailure(id, modelClassError);
       return false;
     }
-    const modelPoolError = this.modelPoolError(id);
-    if (modelPoolError !== undefined) {
-      this.reportModelClassFailure(id, modelPoolError);
-      return false;
-    }
     this.clearModelClassFailure(id);
     return true;
   }
@@ -6524,7 +6504,6 @@ export class ActorMesh {
   private factoryContext(record: ActorRecord): ActorFactoryContext {
     return {
       record,
-      rehydrating: this.rehydratingActorId === record.id,
       getRecord: () => this.actors.get(record.id),
       executionTarget: record.executionConfig?.executionTarget,
       mesh: this,

@@ -335,7 +335,11 @@ export function createAgentExecMcpServer(
                 title,
                 context,
               });
-        return toolOk({ thread_id: id });
+        const warnings = mesh.getModelPoolWarnings(id);
+        return toolOk({
+          thread_id: id,
+          ...(warnings.length > 0 ? { model_config_warnings: warnings } : {}),
+        });
       } catch (err) {
         return toolError(err);
       }
