@@ -10335,11 +10335,11 @@ describe("runStart webhook event routing (Phase 4)", () => {
     expect(mesh).toBeDefined();
     if (!mesh) throw new Error("Mesh not ready");
 
-    // Assert that bad rehydrate worker (t1) is NOT live, and registry marked it retired
-    expect(mesh.get("t1")).toBeUndefined();
+    // Assert that bad rehydrate worker (t1) stays live and active (#1394: boot never retires)
+    expect(mesh.get("t1")).toBeDefined();
     const t1Record = mesh.actors.get("t1");
     expect(t1Record).toBeDefined();
-    expect(t1Record?.status).toBe("retired");
+    expect(t1Record?.status).toBe("active");
 
     // Assert that good rehydrate worker (t2) IS live, and registry left it active
     expect(mesh.get("t2")).toBeDefined();

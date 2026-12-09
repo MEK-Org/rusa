@@ -939,19 +939,6 @@ export class Actor {
     // and a build-throw must be caught + synthesized + forwarded exactly like a
     // provider throw — not escape after `executing=true` with the parent never
     // told the worker died.
-    const resolvablePool = (): RawProviderModelConfig[] => {
-      if (this.opts.modelConfig.length <= 1) return this.opts.modelConfig;
-      const valid = this.opts.modelConfig.filter((entry) => {
-        try {
-          this.opts.resolveProvider(entry);
-          return true;
-        } catch {
-          return false;
-        }
-      });
-      return valid.length > 0 ? valid : this.opts.modelConfig;
-    };
-
     let result: RunResult;
     try {
       if (this.opts.gate) {
@@ -963,7 +950,7 @@ export class Actor {
         // rejection) and re-gating re-selects the correct lane instead of
         // losing the run.
         for (;;) {
-          const gated = this.opts.gate(invoke, resolvablePool(), responsive);
+          const gated = this.opts.gate(invoke, this.opts.modelConfig, responsive);
           const gatedStart: RunStartHandle<RunResult> =
             gated instanceof Promise
               ? { result: gated, started: false, promote: () => {}, cancel: () => false }
@@ -1017,7 +1004,7 @@ export class Actor {
           }
         }
       } else {
-        result = await invoke(resolvablePool()[0]);
+        result = await invoke(this.opts.modelConfig[0]);
       }
     } catch (err) {
       if (err instanceof RunStartCancelledError) {
@@ -1098,14 +1085,22 @@ export class Actor {
   ): Promise<RunResult> {
     if (!this.opts.recoverFailedRuns) {
       // Without recovery a throw is the run's own: executeTurn's terminal
-      // boundary synthesizes and reports it.
-      let primary: CodingProvider;
-      try {
-        primary = this.opts.resolveProvider(selected);
-      } catch (err) {
-        throw new ProviderSelectionError(err);
+      // boundary synthesizes and reports it. When a multi-entry pool has
+      // unresolvable pins (#1394), try the remaining entries before failing.
+      const candidates = [
+        selected,
+        ...this.opts.modelConfig.filter((entry) => !sameModelConfigEntry(entry, selected)),
+      ];
+      let firstErr: unknown;
+      for (const candidate of candidates) {
+        try {
+          const primary = this.opts.resolveProvider(candidate);
+          return runProvider(primary);
+        } catch (err) {
+          if (firstErr === undefined) firstErr = err;
+        }
       }
-      return runProvider(primary);
+      throw new ProviderSelectionError(firstErr);
     }
     const result = await this.attemptPoolEntry(runId, selected, runProvider);
     if (result.success || this.stoppedOnPurpose(result)) return result;

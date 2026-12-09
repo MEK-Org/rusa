@@ -2186,6 +2186,8 @@ describe("ActorMesh", () => {
           deliverAt: "2026-12-09T14:00:00.000Z",
         },
       ],
+      listKnownMessageDeliveries: () => [],
+      readMessageDelivery: () => null,
     };
 
     let catalogRejectsTerra = true;
@@ -2193,6 +2195,7 @@ describe("ActorMesh", () => {
     const runEnds: Array<{ actorId: string; success: boolean; error?: string }> = [];
     const fakeProvider = {
       name: "codex",
+      providerName: "codex",
       run: async () => {
         providerRuns.push("ran");
         return {
@@ -2208,16 +2211,13 @@ describe("ActorMesh", () => {
       rootId: "root",
       scheduledMessages,
       validateSpawn: (req) => {
-        const list = Array.isArray(req.modelConfig)
-          ? req.modelConfig
-          : req.modelConfig
-            ? [req.modelConfig]
-            : [];
-        const resolved = list.map((e) =>
-          typeof e === "string"
-            ? { provider: "codex", model: e }
-            : { provider: e.provider, model: e.model ?? "", effort: e.effort }
-        );
+        const concrete = assertConcreteModelConfig(req.modelConfig);
+        const list = Array.isArray(concrete) ? concrete : [concrete];
+        const resolved = list.map((e) => ({
+          provider: e.provider,
+          model: e.model ?? "",
+          effort: e.effort,
+        }));
         const validCount = resolved.filter(
           (e) => !(catalogRejectsTerra && e.model === "gpt-6.1-terra")
         ).length;
@@ -2246,7 +2246,7 @@ describe("ActorMesh", () => {
           mcpServers: [],
           loadSessionId: () => undefined,
           saveSessionId: () => {},
-          buildPrompt: () => "go",
+          buildPrompt: () => ({ prompt: "go" }),
           debounceMs: 0,
           lifecycle: ctx.lifecycle,
         }),
@@ -2294,7 +2294,7 @@ describe("ActorMesh", () => {
     const partialId = mesh.spawn({
       charter: "partial bad worker",
       parentId: "root",
-      context: { type: "portable" },
+      context: { type: "portable", mode: "brief" },
       modelConfig: [
         { provider: "codex", model: "gpt-6.1-terra" },
         { provider: "claude", model: "claude-opus-5-5" },
@@ -2324,6 +2324,7 @@ describe("ActorMesh", () => {
       }
       return {
         name: entry.provider,
+        providerName: entry.provider,
         run: async () => {
           ranModels.push(entry.model ?? entry.provider);
           return { success: true, output: "ok", exitCode: 0 };
