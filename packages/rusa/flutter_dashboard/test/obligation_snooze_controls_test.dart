@@ -3,7 +3,7 @@
 // owner-only snooze endpoint.
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';

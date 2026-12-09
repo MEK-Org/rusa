@@ -6,7 +6,7 @@
 library;
 
 export 'dashboard_resource_timing_stub.dart'
-    if (dart.library.html) 'dashboard_resource_timing_web.dart'
+    if (dart.library.js_interop) 'dashboard_resource_timing_web.dart'
     show defaultDashboardResourceTimingSource;
 
 const _maxPhaseMs = 86_400_000;

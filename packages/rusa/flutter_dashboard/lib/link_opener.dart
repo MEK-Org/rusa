@@ -1,1 +1,1 @@
-export 'link_opener_stub.dart' if (dart.library.html) 'link_opener_web.dart';
+export 'link_opener_stub.dart' if (dart.library.js_interop) 'link_opener_web.dart';

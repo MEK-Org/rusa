@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 
 import '../assistant_platform.dart';
 import '../breakpoints.dart';

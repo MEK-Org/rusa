@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'dart:convert';
 import 'package:rxdart/rxdart.dart';
 

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 
 /// Exact palette + type from the locked V1.4.0 mockup
 /// (`mockups/dashboard-520/index.html` :root CSS variables). Kept as plain

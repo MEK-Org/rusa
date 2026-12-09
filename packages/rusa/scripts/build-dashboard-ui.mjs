@@ -55,8 +55,12 @@ for (const generated of [
   rmSync(resolve(flutterAppDir, generated), { recursive: true, force: true });
 }
 
+// `--wasm` emits the dart2wasm/skwasm build alongside the dart2js/canvaskit
+// one; flutter_bootstrap.js loads Wasm only where the browser supports WasmGC
+// and otherwise falls back to the JavaScript build (#1385).
 const resolved = resolveFlutterCommand();
-const flutterProc = spawn(resolved.cmd, [...resolved.args, "build", "web", "--release"], {
+const flutterArgs = [...resolved.args, "build", "web", "--release", "--wasm"];
+const flutterProc = spawn(resolved.cmd, flutterArgs, {
   cwd: flutterAppDir,
   stdio: "pipe",
 });
