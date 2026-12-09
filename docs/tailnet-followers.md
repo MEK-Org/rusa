@@ -409,7 +409,8 @@ credentials, reading from or writing a new file inside that actor's working
 directory. Those credentials are the follower's `client.json` plus `token.json`
 (Chat) or `drive-token.json` (Drive). For Chat, `chat.messages.readonly` on the
 follower's `token.json` covers downloads only; follower-local `filePath` uploads
-use the follower's own credential and require the `chat.messages` scope (inline
+use the follower's own credential and require a scope that can create messages —
+`chat.messages`, or Google's narrower `chat.messages.create` (inline
 `contentBase64` uploads still use the leader's credential).
 A follower started by `rusa start` reads them from its `chat.gchatConfigDir`, or
 `~/.config/gchat` if that is unset. The standalone `follower.js` build loads no
@@ -419,7 +420,7 @@ refusal unchanged. A file operation the follower has not answered within 30
 minutes fails the tool call, though a download may still appear afterwards. A v8
 follower's actors keep the "(see #812)" download refusal, as does Slack; a
 follower without `chatAttachmentUpload` keeps the "(see #795)" upload refusal.
-Drive uploads and Slack file operations from a follower are not portable yet.
+Slack file operations from a follower are not portable yet.
 A bwrap-sandboxed worker sees both the default and the configured credential
 directory as empty. An unsandboxed follower, which includes every macOS
 follower, gives its actors no such mask. Desktop capture/control and macOS permissions remain
