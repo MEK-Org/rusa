@@ -280,6 +280,26 @@ function createMemoryInboxStore(): InboxRepository & { entries: InboxEntry[] } {
     actorsWithUnhandled: () => pendingActors((entry) => entry.handledAt === null),
     actorsWithUnseen: () =>
       pendingActors((entry) => entry.handledAt === null && entry.seenAt === null),
+    markVoiceSessionAnswered: (actorId, humanId, sessionId, answeredMessageId, at = new Date()) => {
+      let stamped = 0;
+      for (const entry of entries) {
+        const { payload } = entry;
+        if (
+          entry.actorId !== actorId ||
+          entry.handledAt !== null ||
+          entry.seenAt === null ||
+          payload.type !== "human.voice" ||
+          payload.fromId !== humanId ||
+          payload.sessionId !== sessionId ||
+          payload.answeredAt !== undefined
+        ) {
+          continue;
+        }
+        entry.payload = { ...payload, answeredAt: at.toISOString(), answeredMessageId };
+        stamped++;
+      }
+      return stamped;
+    },
     listRecentHandledEntries: (limit = 50) =>
       entries
         .filter((entry) => entry.handledAt !== null)

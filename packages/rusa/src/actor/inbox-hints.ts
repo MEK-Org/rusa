@@ -1,5 +1,5 @@
 import { ROOM_HUMAN_ENTRY_PAYLOAD_TYPE } from "../repositories/inbox-interruption.js";
-import type { InboxEntry } from "../repositories/inbox-repository.js";
+import { type InboxEntry, VOICE_INBOX_PAYLOAD_TYPE } from "../repositories/inbox-repository.js";
 import type { ChatContextWindow } from "./inbox-chat-context.js";
 import type { InboxOpenQuestions } from "./inbox-open-questions.js";
 
@@ -64,13 +64,17 @@ export function resolveInboxHint(entry: InboxEntry): string | undefined {
 
   // Voice needs its own contract before the general mesh-message branch:
   // speech is lossy and silence reads as a dropped conversation.
-  if (payload.type === "human.voice") {
+  if (payload.type === VOICE_INBOX_PAYLOAD_TYPE) {
+    // A reply already reached this session after a run was shown the memo,
+    // e.g. before a newer memo preempted that run (#1400). Point at what was
+    // said rather than forbid speaking: the reply may have been only the quick
+    // acknowledgement, and the substantive answer may still be owed.
     if (typeof payload.answeredAt === "string" && payload.answeredAt.length > 0) {
       const replyRef =
         typeof payload.answeredMessageId === "string" && payload.answeredMessageId.length > 0
-          ? ` (reply ${payload.answeredMessageId} at ${payload.answeredAt})`
+          ? ` (message ${payload.answeredMessageId} at ${payload.answeredAt})`
           : ` (at ${payload.answeredAt})`;
-      return `This voice memo already received a spoken reply in this session${replyRef}. Do not re-answer it; only finish any remaining work from it and mark it handled.`;
+      return `This voice memo already received a reply in this session${replyRef}. Read chatContext for what was said and do not repeat it or acknowledge again; send only what is still owed, such as the result of work the reply promised, then mark it handled. Use send_message to this message's fromId with its sessionId.`;
     }
     return "This is a live voice memo. Acknowledge immediately with a short, ear-first message; keep progress updates short, assume speech is lossy, and reconfirm understanding more often than in text. Use send_message to this message's fromId with its sessionId.";
   }

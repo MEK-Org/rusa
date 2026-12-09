@@ -4588,7 +4588,8 @@ export class ActorMesh {
       if (!messageId) {
         throw new Error("User message delivery requires durable chat storage");
       }
-      if (sessionId && this.inboxStore?.markVoiceSessionAnswered) {
+      // The replying actor is `fromId`; the human it answers is `toId` (#1400).
+      if (sessionId && this.inboxStore) {
         this.inboxStore.markVoiceSessionAnswered(fromId, toId, sessionId, messageId);
       }
       return { delivered: true };

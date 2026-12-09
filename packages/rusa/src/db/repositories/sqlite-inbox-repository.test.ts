@@ -247,6 +247,61 @@ describe("SqliteInboxRepository", () => {
     expect(store.unseenEntryIds("a")).toEqual(["early"]);
   });
 
+  it("stamps answered state only on seen, unhandled voice memos from that human and session (#1400)", () => {
+    const voice = (id: string, fromId: string, sessionId: string): InboxPayload => ({
+      type: "human.voice",
+      messageId: `m-${id}`,
+      fromId,
+      sessionId,
+    });
+    store.append([
+      { id: "memo", actorId: "a", source: "mesh:u1", payload: voice("memo", "u1", "s1") },
+      { id: "done", actorId: "a", source: "mesh:u1", payload: voice("done", "u1", "s1") },
+      {
+        id: "text",
+        actorId: "a",
+        source: "mesh:u1",
+        payload: { type: "mesh.message", fromId: "u1", sessionId: "s1" },
+      },
+      { id: "session", actorId: "a", source: "mesh:u1", payload: voice("session", "u1", "s2") },
+      { id: "human", actorId: "a", source: "mesh:u2", payload: voice("human", "u2", "s1") },
+      { id: "theirs", actorId: "b", source: "mesh:u1", payload: voice("theirs", "u1", "s1") },
+    ]);
+    store.markHandled("a", ["done"]);
+    store.markSeen("a", store.unseenEntryIds("a"));
+    store.markSeen("b", store.unseenEntryIds("b"));
+    // Delivered after the seen mark: no run has been shown it yet.
+    store.append([
+      { id: "unseen", actorId: "a", source: "mesh:u1", payload: voice("unseen", "u1", "s1") },
+    ]);
+
+    const firstAt = new Date("2026-07-13T13:00:00Z");
+    expect(store.markVoiceSessionAnswered("a", "u1", "s1", "reply-1", firstAt)).toBe(1);
+    expect(store.read("a", "memo")?.payload).toMatchObject({
+      type: "human.voice",
+      messageId: "m-memo",
+      answeredAt: firstAt.toISOString(),
+      answeredMessageId: "reply-1",
+    });
+    for (const id of ["done", "text", "session", "human", "unseen"]) {
+      expect(store.read("a", id)?.payload.answeredAt).toBeUndefined();
+    }
+    expect(store.read("b", "theirs")?.payload.answeredAt).toBeUndefined();
+
+    // A later reply keeps the first answer and stamps the memo once it is seen.
+    store.markSeen("a", ["unseen"]);
+    const laterAt = new Date("2026-07-13T14:00:00Z");
+    expect(store.markVoiceSessionAnswered("a", "u1", "s1", "reply-2", laterAt)).toBe(1);
+    expect(store.read("a", "memo")?.payload).toMatchObject({
+      answeredAt: firstAt.toISOString(),
+      answeredMessageId: "reply-1",
+    });
+    expect(store.read("a", "unseen")?.payload).toMatchObject({
+      answeredAt: laterAt.toISOString(),
+      answeredMessageId: "reply-2",
+    });
+  });
+
   it("promotes recovery priority when any qualifying entry is responsive", () => {
     store.append([
       { id: "a-normal", actorId: "a", source: "chat", payload: { type: "normal" } },

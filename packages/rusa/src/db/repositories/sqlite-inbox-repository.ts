@@ -12,6 +12,7 @@ import {
   type InboxPayload,
   type InboxRepository,
   type MarkHandledResult,
+  VOICE_INBOX_PAYLOAD_TYPE,
   validateInboxPayload,
 } from "../../repositories/inbox-repository.js";
 
@@ -363,53 +364,36 @@ export class SqliteInboxRepository implements InboxRepository {
 
   markVoiceSessionAnswered(
     actorId: string,
-    fromId: string,
+    humanId: string,
     sessionId: string,
     answeredMessageId: string,
     answeredAt = this.now()
   ): number {
     if (!Number.isFinite(answeredAt.getTime())) throw new Error("invalid answeredAt");
-    const stamp = answeredAt.toISOString();
-    return this.db.transaction(() => {
-      const rows = this.db
-        .prepare(
-          `SELECT id, payload_json FROM actor_inbox_entries
-           WHERE actor_id = ?
-             AND handled_at IS NULL
-             AND delivered_at <= ?`
-        )
-        .all(actorId, stamp) as Array<{ id: string; payload_json: string }>;
-      const update = this.db.prepare(
-        `UPDATE actor_inbox_entries SET payload_json = ? WHERE actor_id = ? AND id = ?`
-      );
-      let updated = 0;
-      for (const row of rows) {
-        let parsed: Record<string, unknown>;
-        try {
-          const raw = JSON.parse(row.payload_json);
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-          parsed = raw as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (
-          parsed.type !== "human.voice" ||
-          parsed.fromId !== fromId ||
-          parsed.sessionId !== sessionId ||
-          typeof parsed.answeredAt === "string"
-        ) {
-          continue;
-        }
-        const nextPayload = JSON.stringify({
-          ...parsed,
-          answeredAt: stamp,
-          answeredMessageId,
-        });
-        update.run(nextPayload, actorId, row.id);
-        updated++;
-      }
-      return updated;
-    })();
+    // Only seen entries: a run starts with its inbox marked seen, and work
+    // that arrives during the run stays unseen until the next run is queued.
+    // So a reply, even one already in flight when a new memo preempted its
+    // run, never stamps a memo that no run has been shown (#1400).
+    return this.db
+      .prepare(
+        `UPDATE actor_inbox_entries
+         SET payload_json = json_set(payload_json, '$.answeredAt', ?, '$.answeredMessageId', ?)
+         WHERE actor_id = ?
+           AND handled_at IS NULL
+           AND seen_at IS NOT NULL
+           AND json_extract(payload_json, '$.type') = ?
+           AND json_extract(payload_json, '$.fromId') = ?
+           AND json_extract(payload_json, '$.sessionId') = ?
+           AND json_extract(payload_json, '$.answeredAt') IS NULL`
+      )
+      .run(
+        answeredAt.toISOString(),
+        answeredMessageId,
+        actorId,
+        VOICE_INBOX_PAYLOAD_TYPE,
+        humanId,
+        sessionId
+      ).changes;
   }
 
   replaceEntries(

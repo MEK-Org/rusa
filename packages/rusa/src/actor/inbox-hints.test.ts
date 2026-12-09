@@ -94,6 +94,26 @@ describe("inbox hints", () => {
       expect(hint).toContain("send_message");
     });
 
+    it("points an already-answered human.voice memo at chatContext instead of a fresh acknowledgement (#1400)", () => {
+      const entry = makeEntry({
+        source: "mesh:00000000-0000-4000-8000-000000000001",
+        payload: {
+          type: "human.voice",
+          messageId: "msg-456",
+          fromId: "00000000-0000-4000-8000-000000000001",
+          sessionId: "voice-1",
+          answeredAt: "2026-07-13T13:00:00.000Z",
+          answeredMessageId: "reply-1",
+        },
+      });
+      const hint = resolveInboxHint(entry);
+      expect(hint).toContain("already received a reply");
+      expect(hint).toContain("reply-1");
+      expect(hint).toContain("chatContext");
+      expect(hint).toContain("mark it handled");
+      expect(hint).not.toContain("Acknowledge immediately");
+    });
+
     it("carries the mechanically rendered bounded context for voice.transfer", () => {
       const hint = resolveInboxHint(
         makeEntry({
