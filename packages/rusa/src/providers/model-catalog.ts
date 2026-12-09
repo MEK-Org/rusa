@@ -240,7 +240,9 @@ export async function recordAndExtractModelCatalog(opts: {
 
   try {
     const result = await extractModelCatalog(opts.rawOutput, descriptor, opts.geminiApiKey);
-    if (result.status === "known" && result.entries.length > 0) {
+    const normalized =
+      result.status === "known" ? normalizeModelEntries(opts.provider, result.entries) : [];
+    if (result.status === "known" && normalized.length > 0) {
       if (id && opts.scrapeStore) {
         try {
           opts.scrapeStore.recordParsed(id, result.entries);
@@ -248,7 +250,7 @@ export async function recordAndExtractModelCatalog(opts: {
           /* best effort */
         }
       }
-      setProviderModelCatalog(opts.provider, result.entries);
+      setProviderModelCatalog(opts.provider, normalized);
       return result;
     } else {
       const message =
@@ -288,10 +290,11 @@ function slugCase(identifier: string): string {
 }
 
 /**
- * A Codex slug as accepted by `--model`: lowercase alphanumerics plus `.`,
- * `_` and `-`, never whitespace. Mirrors the cache's `slug` field shape.
+ * Known non-effort parenthesized UI tags that the Codex `/model` picker can
+ * append after a slug (e.g. `gpt-5.5 (current)`). Bounded so an arbitrary
+ * parenthesized word like `GPT-6.1 (Terra)` is never stripped to a shorter id.
  */
-const CODEX_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+const CODEX_UI_ANNOTATION_PATTERN = /^\((?:current|default|latest)\)$/i;
 
 /**
  * The full catalog slug for a scraped Codex identifier, or undefined when the
@@ -301,8 +304,8 @@ const CODEX_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
  * where sibling rows are hyphenated slugs. `parseCodexModel` alone truncates
  * that label at its first space, yielding "gpt-6.1" — a shorter identifier
  * that names a different model or none, yet still passes pin validation. Only
- * a recognized effort qualifier ("gpt-6.2-sol medium") or a parenthesized UI
- * annotation ("gpt-5.5 (current)") may be stripped from a slug; any other
+ * a recognized effort qualifier ("gpt-6.2-sol medium") or a known parenthesized
+ * UI annotation ("gpt-5.5 (current)") may be stripped from a slug; any other
  * spaced remainder means the row is presentation text whose true slug the
  * panel never showed, and the row is dropped rather than guessed at.
  */
@@ -311,11 +314,15 @@ function codexCatalogSlug(identifier: string): string | undefined {
   const parsed = parseCodexModel(trimmed);
   const base = parsed.model ?? trimmed;
   const remainder = trimmed.slice(base.length).trim();
-  if (remainder && parsed.reasoningEffort === undefined && !/^\(.*\)$/.test(remainder)) {
+  if (
+    remainder &&
+    parsed.reasoningEffort === undefined &&
+    !CODEX_UI_ANNOTATION_PATTERN.test(remainder)
+  ) {
     return undefined;
   }
   const slug = base.toLowerCase();
-  return CODEX_SLUG_PATTERN.test(slug) ? slug : undefined;
+  return slug.length > 0 && !/\s/.test(slug) ? slug : undefined;
 }
 
 /**

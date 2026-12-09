@@ -1289,15 +1289,53 @@ describe("codex spaced picker labels (#1395)", () => {
       { displayLabel: "gpt-6.2-sol medium", identifier: "gpt-6.2-sol medium", passable: true },
       // Parenthesized UI annotation: still strips to the base slug.
       { displayLabel: "gpt-5.5 (current)", identifier: "gpt-5.5 (current)", passable: true },
-      // Spaced display label: unparseable, dropped whole — never truncated.
+      { displayLabel: "gpt-5.4 (default)", identifier: "gpt-5.4 (default)", passable: true },
+      // Non-whitespace cache slugs with `/` or `:` are preserved.
+      { displayLabel: "org/gpt-6.1:beta", identifier: "org/gpt-6.1:beta", passable: true },
+      // Spaced display labels and arbitrary parenthesized text: dropped whole, never truncated.
       { displayLabel: "GPT-6.1 Terra", identifier: "GPT-6.1 Terra", passable: true },
+      { displayLabel: "GPT-6.1 (Terra)", identifier: "GPT-6.1 (Terra)", passable: true },
+      {
+        displayLabel: "gpt-6.1 (foo) Terra (bar)",
+        identifier: "gpt-6.1 (foo) Terra (bar)",
+        passable: true,
+      },
     ]);
 
     expect(normalized.map((e) => e.identifier)).toEqual([
       "gpt-6.1-terra",
       "gpt-6.2-sol",
       "gpt-5.5",
+      "gpt-5.4",
+      "org/gpt-6.1:beta",
     ]);
+  });
+
+  it("treats an all-dropped scrape as unknown and preserves a previously known catalog", async () => {
+    setProviderModelCatalog("codex", [
+      { displayLabel: "gpt-6.2-sol", identifier: "gpt-6.2-sol", passable: true },
+    ]);
+    vi.mocked(getGeminiClient).mockReturnValue({
+      models: { generateContent: vi.fn().mockResolvedValue({}) },
+    } as never);
+    vi.mocked(extractGeminiText).mockResolvedValue(
+      JSON.stringify({
+        entries: [
+          { displayLabel: "GPT-6.1 Terra", identifier: "GPT-6.1 Terra", passable: true },
+          { displayLabel: "GPT-6.1 (Terra)", identifier: "GPT-6.1 (Terra)", passable: true },
+        ],
+      })
+    );
+
+    const result = await recordAndExtractModelCatalog({
+      provider: "codex",
+      rawOutput: "Select Model\n1. GPT-6.1 Terra\n2. GPT-6.1 (Terra)",
+      geminiApiKey: "test-key",
+    });
+
+    expect(result.status).toBe("unknown");
+    expect(result.entries).toEqual([]);
+    expect(getProviderModelCatalog("codex")?.map((e) => e.identifier)).toEqual(["gpt-6.2-sol"]);
   });
 });
 
