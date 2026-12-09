@@ -179,15 +179,18 @@ describe("RootControlService", () => {
     expect(events).toEqual([]);
   });
 
-  it("rejects an unconfigured provider before mutating the mesh", () => {
+  it("delegates provider validation to mesh.spawn instead of a separate allowlist (#1394)", () => {
     const { mesh, service } = setup();
+    mesh.spawn.mockImplementationOnce(() => {
+      throw new Error('provider "missing" is not configured under "providers" in config.yaml');
+    });
     expect(() =>
       service.spawnChild(
         { charter: "work", modelConfig: { provider: "missing", model: "claude-sonnet-4-6" } },
         "00000000-0000-4000-8000-000000000001"
       )
-    ).toThrow(/unknown provider/);
-    expect(mesh.spawn).not.toHaveBeenCalled();
+    ).toThrow(/provider "missing" is not configured/);
+    expect(mesh.spawn).toHaveBeenCalledTimes(1);
   });
 
   it("rejects spawnChild when modelConfig is an empty pool", () => {
@@ -299,9 +302,12 @@ describe("RootControlService", () => {
     });
   });
 
-  it("applies the provider allowlist to the resolved pool, not the reference", () => {
+  it("forwards a class reference to mesh.spawn so mesh validates the resolved pool (#1394)", () => {
     const { mesh, service } = setup({
       resolveModelConfig: () => [{ provider: "missing", model: "some-model" }],
+    });
+    mesh.spawn.mockImplementationOnce(() => {
+      throw new Error('provider "missing" is not configured under "providers" in config.yaml');
     });
 
     expect(() =>
@@ -309,8 +315,8 @@ describe("RootControlService", () => {
         { charter: "work", modelConfig: { class: "fast" } },
         "00000000-0000-4000-8000-000000000001"
       )
-    ).toThrow(/unknown provider: missing/);
-    expect(mesh.spawn).not.toHaveBeenCalled();
+    ).toThrow(/provider "missing" is not configured/);
+    expect(mesh.spawn).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a class reference with a clear error when no resolver is wired in", () => {
@@ -333,7 +339,10 @@ describe("RootControlService", () => {
       createActor: () => ({ run: vi.fn() }) as unknown as Actor,
       validateSpawn: (request) => {
         if (isModelClassReference(request.modelConfig) && request.modelConfig.class === "fast") {
-          return [{ provider: "agy", model: "gemini-3.5-flash-medium", effort: "high" }];
+          return {
+            modelConfig: [{ provider: "agy", model: "gemini-3.5-flash-medium", effort: "high" }],
+            warnings: [],
+          };
         }
         throw new Error("unexpected modelConfig");
       },

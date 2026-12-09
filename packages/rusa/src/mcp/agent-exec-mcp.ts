@@ -313,20 +313,35 @@ export function createAgentExecMcpServer(
     async ({ charter, model_config, conversation_id, title, context_mode, target }) => {
       try {
         const context = resolveContextSelection(context_mode);
-        const id =
+        const { id, warnings } =
           selfId === rootId && options?.rootControl
-            ? options.rootControl.spawnChild(
-                {
-                  executionTarget: target,
-                  charter,
-                  modelConfig: model_config,
-                  conversationId: conversation_id,
-                  title,
-                  context,
-                },
-                "root-llm"
-              )
-            : mesh.spawn({
+            ? options.rootControl.spawnChildWithWarnings
+              ? options.rootControl.spawnChildWithWarnings(
+                  {
+                    executionTarget: target,
+                    charter,
+                    modelConfig: model_config,
+                    conversationId: conversation_id,
+                    title,
+                    context,
+                  },
+                  "root-llm"
+                )
+              : {
+                  id: options.rootControl.spawnChild(
+                    {
+                      executionTarget: target,
+                      charter,
+                      modelConfig: model_config,
+                      conversationId: conversation_id,
+                      title,
+                      context,
+                    },
+                    "root-llm"
+                  ),
+                  warnings: [],
+                }
+            : mesh.spawnWithWarnings({
                 executionTarget: target,
                 charter,
                 parentId: selfId,
@@ -335,7 +350,6 @@ export function createAgentExecMcpServer(
                 title,
                 context,
               });
-        const warnings = mesh.consumeSpawnWarnings(id);
         return toolOk({
           thread_id: id,
           ...(warnings.length > 0 ? { model_config_warnings: warnings } : {}),

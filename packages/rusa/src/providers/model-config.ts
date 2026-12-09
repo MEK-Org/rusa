@@ -227,7 +227,7 @@ export function fillModelConfigFromCurrent(
 export function validateModelConfigPool(
   config: RusaConfig,
   input: ModelConfigInput,
-  opts: { portable: boolean; allowPartial?: boolean }
+  opts: { portable: boolean }
 ): ProviderModelConfig[] {
   return validateModelConfigPoolWithWarnings(config, input, opts).modelConfig;
 }

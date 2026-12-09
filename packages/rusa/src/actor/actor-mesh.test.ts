@@ -1891,7 +1891,7 @@ describe("ActorMesh", () => {
       });
     };
     const { mesh, registry, tick } = setup({
-      validateSpawn: (request) => resolve(request.modelConfig),
+      validateSpawn: (request) => ({ modelConfig: resolve(request.modelConfig), warnings: [] }),
       validateModel: (_record, input) => resolve(input),
     });
 
@@ -2340,11 +2340,14 @@ describe("ActorMesh", () => {
       validateSpawn: (request) => {
         const concrete = assertConcreteModelConfig(request.modelConfig);
         const entries = Array.isArray(concrete) ? concrete : [concrete];
-        return entries.map((entry) => ({
-          provider: entry.provider,
-          model: entry.model ?? "required-model",
-          effort: entry.effort,
-        }));
+        return {
+          modelConfig: entries.map((entry) => ({
+            provider: entry.provider,
+            model: entry.model ?? "required-model",
+            effort: entry.effort,
+          })),
+          warnings: [],
+        };
       },
     });
     const id = mesh.spawn({

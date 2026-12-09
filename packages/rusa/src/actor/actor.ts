@@ -1065,6 +1065,34 @@ export class Actor {
   }
 
   /**
+   * Filter out pool entries that currently fail provider validation (#1394),
+   * falling back to the full pool when zero entries resolve so the run still
+   * fails through the standard failed-run path. Probing goes through the
+   * validation-only {@link ActorOptions.validatePoolEntry} hook: resolving a
+   * provider just to probe it would construct (and discard) one provider per
+   * entry per run, so without the hook every entry is assumed resolvable.
+   * Recovery actors are filtered the same way: the chain in
+   * {@link runWithPoolFallback} still iterates the declared pool, so a
+   * known-bad entry is never selected as primary but keeps its one accounted
+   * attempt if a run on a good entry fails.
+   */
+  private resolvableModelPool(): RawProviderModelConfig[] {
+    const validate = this.opts.validatePoolEntry;
+    if (!validate || this.opts.modelConfig.length <= 1) {
+      return this.opts.modelConfig;
+    }
+    const resolvable = this.opts.modelConfig.filter((entry) => {
+      try {
+        validate(entry);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    return resolvable.length > 0 ? resolvable : this.opts.modelConfig;
+  }
+
+  /**
    * Run the gated primary entry, then — only for an actor with
    * {@link ActorOptions.recoverFailedRuns} — recover a failed run onto the
    * remaining entries of the declared modelConfig pool, in configured order,
@@ -1087,30 +1115,6 @@ export class Actor {
    * bounded diagnostic, and recovery never sleeps in a pacer queue mid-run while
    * holding an active execution slot.
    */
-  /**
-   * Filter out pool entries that currently fail provider validation (#1394),
-   * falling back to the full pool when zero entries resolve so the run still
-   * fails through the standard failed-run path. Probing goes through the
-   * validation-only {@link ActorOptions.validatePoolEntry} hook: resolving a
-   * provider just to probe it would construct (and discard) one provider per
-   * entry per run, so without the hook every entry is assumed resolvable.
-   */
-  private resolvableModelPool(): RawProviderModelConfig[] {
-    const validate = this.opts.validatePoolEntry;
-    if (!validate || this.opts.recoverFailedRuns || this.opts.modelConfig.length <= 1) {
-      return this.opts.modelConfig;
-    }
-    const resolvable = this.opts.modelConfig.filter((entry) => {
-      try {
-        validate(entry);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    return resolvable.length > 0 ? resolvable : this.opts.modelConfig;
-  }
-
   private async runWithPoolFallback(
     runId: string,
     selected: RawProviderModelConfig,

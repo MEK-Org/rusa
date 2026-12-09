@@ -627,9 +627,7 @@ interface ActorMeshBaseOptions {
    * id or durable record is created — bounds the pool, enforces portable-only
    * above length one, validates each tuple, and rejects duplicates.
    */
-  validateSpawn?: (
-    req: SpawnRequest
-  ) => ProviderModelConfig[] | { modelConfig: ProviderModelConfig[]; warnings: string[] };
+  validateSpawn?: (req: SpawnRequest) => { modelConfig: ProviderModelConfig[]; warnings: string[] };
   /**
    * Placement gate, consulted for every spawn that names an
    * `executionTarget`. Fail-closed by omission: a runtime that cannot place
@@ -961,15 +959,15 @@ export class ActorMesh {
   readonly actors: ActorRepository;
   readonly principals?: PrincipalRepository;
   private readonly createActor: ActorFactory;
-  private readonly validateSpawn?: (
-    req: SpawnRequest
-  ) => ProviderModelConfig[] | { modelConfig: ProviderModelConfig[]; warnings: string[] };
+  private readonly validateSpawn?: (req: SpawnRequest) => {
+    modelConfig: ProviderModelConfig[];
+    warnings: string[];
+  };
   private readonly supportsExecutionTarget?: (target: string) => boolean;
   private readonly validateModel?: (
     record: ActorRecord,
     modelConfig: ModelConfigInput
   ) => ProviderModelConfig[];
-  private readonly spawnWarnings = new Map<string, string[]>();
   private readonly validateContext?: (record: ActorRecord, context: ContextConfig) => void;
   /** The execution coordinator: live actors, construction, dispatch, admission. */
   private readonly runs: RunManager;
@@ -3552,24 +3550,27 @@ export class ActorMesh {
    * operations, and is consistent with {@link rehydrate}, which also never wakes.
    */
   spawn(req: SpawnRequest): string {
+    return this.spawnWithWarnings(req).id;
+  }
+
+  /**
+   * Like {@link spawn}, returning both the new actor id and any non-fatal
+   * per-entry model-config warnings surfaced by `validateSpawn` (#1394).
+   */
+  spawnWithWarnings(req: SpawnRequest): { id: string; warnings: string[] } {
     const charter = req.charter?.trim();
     if (!charter) throw new Error("charter is required");
     this.assertPlacementSupported(req.executionTarget);
     assertSpawnContextSupported(req);
     const validated = this.validateSpawn?.(req);
-    const modelConfig = Array.isArray(validated)
-      ? validated
-      : validated
-        ? validated.modelConfig
-        : normalizeModelConfigList(req.modelConfig);
-    const spawnWarnings = validated && !Array.isArray(validated) ? validated.warnings : [];
+    const modelConfig = validated
+      ? validated.modelConfig
+      : normalizeModelConfigList(req.modelConfig);
+    const warnings = validated ? validated.warnings : [];
     if (modelConfig.length === 0) {
       throw new Error("modelConfig must declare at least one provider/model entry");
     }
     const id = this.idgen();
-    if (spawnWarnings.length > 0) {
-      this.spawnWarnings.set(id, spawnWarnings);
-    }
     const parentId = req.parentId === null ? null : this.resolveThreadId(req.parentId);
     // Store provenance only when the caller declared a class in modelConfig.
     // The validation gate resolves that reference to this concrete snapshot;
@@ -3651,7 +3652,7 @@ export class ActorMesh {
       // TODO: Consider extracting the human or controller principal and storing it in payload.requestedBy
       payload: JSON.stringify({ parentId }),
     });
-    return id;
+    return { id, warnings };
   }
 
   /**
@@ -5949,17 +5950,6 @@ export class ActorMesh {
    */
   modelClassError(id: string): string | undefined {
     return this.actors.get(id)?.modelClassError;
-  }
-
-  /**
-   * Return and clear per-entry resolution warnings captured during `spawn`
-   * validation, used to surface non-fatal partial-pool errors (#1394).
-   */
-  consumeSpawnWarnings(id: string): string[] {
-    const warnings = this.spawnWarnings.get(id);
-    if (!warnings) return [];
-    this.spawnWarnings.delete(id);
-    return warnings;
   }
 
   /** Record a coalesced visible failure at a boot or dispatch refusal site. */
