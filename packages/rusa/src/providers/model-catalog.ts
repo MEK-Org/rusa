@@ -288,9 +288,42 @@ function slugCase(identifier: string): string {
 }
 
 /**
+ * A Codex slug as accepted by `--model`: lowercase alphanumerics plus `.`,
+ * `_` and `-`, never whitespace. Mirrors the cache's `slug` field shape.
+ */
+const CODEX_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+
+/**
+ * The full catalog slug for a scraped Codex identifier, or undefined when the
+ * row is unparseable.
+ *
+ * #1395: the /model picker can render a spaced display label ("GPT-6.1 Terra")
+ * where sibling rows are hyphenated slugs. `parseCodexModel` alone truncates
+ * that label at its first space, yielding "gpt-6.1" — a shorter identifier
+ * that names a different model or none, yet still passes pin validation. Only
+ * a recognized effort qualifier ("gpt-6.2-sol medium") or a parenthesized UI
+ * annotation ("gpt-5.5 (current)") may be stripped from a slug; any other
+ * spaced remainder means the row is presentation text whose true slug the
+ * panel never showed, and the row is dropped rather than guessed at.
+ */
+function codexCatalogSlug(identifier: string): string | undefined {
+  const trimmed = identifier.trim();
+  const parsed = parseCodexModel(trimmed);
+  const base = parsed.model ?? trimmed;
+  const remainder = trimmed.slice(base.length).trim();
+  if (remainder && parsed.reasoningEffort === undefined && !/^\(.*\)$/.test(remainder)) {
+    return undefined;
+  }
+  const slug = base.toLowerCase();
+  return CODEX_SLUG_PATTERN.test(slug) ? slug : undefined;
+}
+
+/**
  * Normalizes model entries for a provider if necessary.
  * For Codex, entries that include reasoning effort suffixes (e.g. 'gpt-5.6-sol medium')
  * are normalized to their base model identifier and display label ('gpt-5.6-sol').
+ * Entries whose identifier is a spaced display label rather than a slug are
+ * dropped (#1395).
  *
  * Model names are case-insensitive (#974). Identifiers are stored lowercase
  * where the provider's native launch value is lowercase by construction:
@@ -315,8 +348,8 @@ export function normalizeModelEntries(
     const seen = new Set<string>();
     const normalized: ModelEntry[] = [];
     for (const entry of entries) {
-      const { model } = parseCodexModel(entry.identifier);
-      const slug = (model || entry.identifier).toLowerCase();
+      const slug = codexCatalogSlug(entry.identifier);
+      if (slug === undefined) continue;
       if (!seen.has(slug)) {
         seen.add(slug);
         normalized.push({

@@ -17,6 +17,7 @@ import {
   ingestCodexHostModels,
   ingestKimiHostModels,
   type ModelEntry,
+  normalizeModelEntries,
   PROVIDER_MODEL_DESCRIPTORS,
   parseAgyModelsOutput,
   populateModelCatalogsFromDb,
@@ -1240,6 +1241,63 @@ describe("codex catalog identifier case across refreshes", () => {
     expect(validateModelPin("kimi", "KIMI-CODE/K3")).toMatchObject({ model: "Kimi-Code/K3" });
     expect(() => validateModelPin("kimi", "k3")).toThrow();
     expect(() => validateModelPin("kimi", "kimi-code/k9")).toThrow();
+  });
+});
+
+describe("codex spaced picker labels (#1395)", () => {
+  // The /model picker can render a spaced display label ("GPT-6.1 Terra")
+  // where sibling rows are hyphenated slugs. The LLM extraction stays grounded
+  // in the panel and copies that label into both fields; the catalog must
+  // never turn it into the shorter, different identifier "gpt-6.1".
+  const spacedPanel = "Select Model and Effort\n› 1. gpt-6.2-sol\n  2. GPT-6.1 Terra\n  3. gpt-5.5";
+  const spacedPanelEntries = [
+    { displayLabel: "gpt-6.2-sol", identifier: "gpt-6.2-sol", passable: true },
+    { displayLabel: "GPT-6.1 Terra", identifier: "GPT-6.1 Terra", passable: true },
+    { displayLabel: "gpt-5.5", identifier: "gpt-5.5", passable: true },
+  ];
+
+  it("drops a spaced panel row instead of truncating it to a shorter identifier", async () => {
+    vi.mocked(getGeminiClient).mockReturnValue({
+      models: { generateContent: vi.fn().mockResolvedValue({}) },
+    } as never);
+    vi.mocked(extractGeminiText).mockResolvedValue(JSON.stringify({ entries: spacedPanelEntries }));
+
+    const res = await recordAndExtractModelCatalog({
+      provider: "codex",
+      rawOutput: spacedPanel,
+      geminiApiKey: "key",
+    });
+
+    expect(res.status).toBe("known");
+    const identifiers = (getProviderModelCatalog("codex") ?? []).map((e) => e.identifier);
+    expect(identifiers).toEqual(["gpt-6.2-sol", "gpt-5.5"]);
+    expect(identifiers).not.toContain("gpt-6.1");
+    // The truncated form must not validate, and the hyphenated rows still do.
+    expect(() => validateModelPin("codex", "gpt-6.1")).toThrow(/rejected "gpt-6.1"/);
+    expect(validateModelPin("codex", "gpt-6.2-sol")).toEqual({
+      status: "accepted",
+      model: "gpt-6.2-sol",
+      efforts: undefined,
+    });
+  });
+
+  it("normalizeModelEntries keeps slug rows and drops unparseable spaced labels", () => {
+    const normalized = normalizeModelEntries("codex", [
+      // Capitalized hyphenated display name: canonicalized to its slug.
+      { displayLabel: "GPT-6.1-Terra", identifier: "GPT-6.1-Terra", passable: true },
+      // Legacy effort qualifier: still splits off the base slug.
+      { displayLabel: "gpt-6.2-sol medium", identifier: "gpt-6.2-sol medium", passable: true },
+      // Parenthesized UI annotation: still strips to the base slug.
+      { displayLabel: "gpt-5.5 (current)", identifier: "gpt-5.5 (current)", passable: true },
+      // Spaced display label: unparseable, dropped whole — never truncated.
+      { displayLabel: "GPT-6.1 Terra", identifier: "GPT-6.1 Terra", passable: true },
+    ]);
+
+    expect(normalized.map((e) => e.identifier)).toEqual([
+      "gpt-6.1-terra",
+      "gpt-6.2-sol",
+      "gpt-5.5",
+    ]);
   });
 });
 
