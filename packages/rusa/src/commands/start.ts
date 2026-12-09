@@ -3302,6 +3302,17 @@ async function composeStart(
         portable: effectiveContext?.type === "portable",
       });
     },
+    validateActiveModelPool: (_record, pool) => {
+      try {
+        for (const candidate of pool) {
+          resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
+        }
+        return undefined;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        return `declared modelConfig [${describeModelConfigPool(pool)}] could not be resolved: ${reason}`;
+      }
+    },
     validateContext: (record, context) => {
       assertSpawnContextSupported({ context });
       const effectivePool =
@@ -3646,28 +3657,44 @@ async function composeStart(
       const modelConfigPool: readonly RawProviderModelConfig[] =
         rec.modelConfig ??
         (rootBootModelConfig ? [rootBootModelConfig.modelConfig[0] as ProviderModelConfig] : []);
+      let poolResolutionError: string | undefined;
       try {
         for (const candidate of modelConfigPool) {
           resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
-        const errorMsg = `worker ${id} spawn failed: declared modelConfig [${describeModelConfigPool(modelConfigPool)}] could not be resolved: ${reason}`;
-        console.error(`[mesh] ${errorMsg}`);
+        poolResolutionError = `declared modelConfig [${describeModelConfigPool(modelConfigPool)}] could not be resolved: ${reason}`;
+      }
+      if (poolResolutionError !== undefined) {
+        if (ctx.rehydrating) {
+          // Rehydrating an existing active actor against a catalog that rejects
+          // one of its pins must not retire it (#1394). Leave it active so
+          // scheduled messages survive the boot, report the failure to its
+          // parent, and reuse the #626 pre-run gate to refuse runs until the
+          // pool resolves again.
+          const errorMsg = `worker ${id} rehydration deferred: ${poolResolutionError}`;
+          console.error(`[mesh] ${errorMsg}`);
+          mesh.reportModelClassFailure(id, poolResolutionError);
+          routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
+        } else {
+          const errorMsg = `worker ${id} spawn failed: ${poolResolutionError}`;
+          console.error(`[mesh] ${errorMsg}`);
 
-        teardownActorMcp(id);
-        actors.patch(id, { status: "retired" });
+          teardownActorMcp(id);
+          actors.patch(id, { status: "retired" });
 
-        mesh.recordEvent({
-          kind: "run_end",
-          actorId: id,
-          success: false,
-          detail: "spawn failed",
-          body: errorMsg,
-        });
+          mesh.recordEvent({
+            kind: "run_end",
+            actorId: id,
+            success: false,
+            detail: "spawn failed",
+            body: errorMsg,
+          });
 
-        routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
-        throw new Error(errorMsg);
+          routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
+          throw new Error(errorMsg);
+        }
       }
 
       try {
