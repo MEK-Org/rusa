@@ -36,7 +36,7 @@ describe("remote actor run accounting", () => {
   let handle: ActorHandle;
   let failures: Error[];
   let accountingErrors: string[];
-  let admits: Array<{ responsive: boolean; mode: string }>;
+  let admits: Array<{ responsive: boolean; mode: string; preflight?: boolean }>;
   let gateCalls: number;
   let snapshotCalls: number;
   let placementHeld: boolean;
@@ -273,7 +273,7 @@ describe("remote actor run accounting", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(admits).toEqual([{ responsive: false, mode: "ordinary" }]);
+    expect(admits).toEqual([{ responsive: false, mode: "ordinary", preflight: true }]);
     expect(gateCalls).toBe(0);
     expect(remote.commands).toContainEqual({
       actorId: ACTOR_ID,
