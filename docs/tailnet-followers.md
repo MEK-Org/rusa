@@ -344,7 +344,7 @@ Follower updates can be triggered via four paths:
    - `GET /api/mesh/followers/:id/update`
    - `POST /api/mesh/followers/update-all`
 3. **Update MCP tool** (requires the `update` capability):
-   - `update_follower` (`follower_id`) - dispatches an update for one named follower to the active trigger's `targetSha` and `branch` (the release the leader is running), using the same `FollowerHub.updateFollower` path as the operator route. Intended for retrying a follower whose automatic update previously failed after the host is repaired.
+   - `update_follower` (`follower_id`) - retries an update for one named follower whose automatic update previously failed for the active trigger's `targetSha` and `branch` (the release the leader is running), using the same `FollowerHub.updateFollower` path as the operator route. Refuses unless the reconciler has a recorded failure (`hasFailed`) for that follower against the active trigger, or while a leader maintenance shutdown is pending.
 4. **Automatic leader-update trigger & reconciliation**:
    - When the leader self-updates via the `update` tool, `executeUpdate` persists an active `FollowerUpdateTrigger` to `<mcHome>/data/follower-update-trigger.json` *after* the update is committed and drained, immediately before the restart exit. A failed or timed-out leader update never writes a trigger — and neither does one that fails after a green build, since that path rolls the checkout back to the old SHA and no trigger may name a revision the leader reverted.
    - The document is schema-versioned. A trigger file that is unparseable or of an unrecognised shape is reported through the application logger as invalid — distinctly from "no active trigger" — and never prevents the leader from starting.

@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { TriggerLoadResult } from "../remote-instances/follower-update-trigger-store.js";
 import type { FollowerUpdateStatus } from "../remote-instances/protocol.js";
 import type { MaintenanceShutdownCoordinator } from "../update/maintenance-shutdown.js";
 import {
@@ -15,7 +16,8 @@ import { createMcpServer } from "./strict-server.js";
 export const UPDATE_MCP_NAME = "update";
 
 export interface FollowerUpdateDeps {
-  getActiveTrigger: () => { targetSha: string; branch: string } | null;
+  readTrigger: () => TriggerLoadResult;
+  hasFailed: (followerId: string, targetSha: string) => boolean;
   updateFollower: (
     followerId: string,
     options: { targetSha: string; branch: string }
@@ -51,8 +53,6 @@ export interface ShutdownToolOutcome {
 export interface UpdateFollowerToolOutcome {
   ok: boolean;
   message: string;
-  followerId?: string;
-  updateStatus?: FollowerUpdateStatus;
 }
 
 /**
@@ -152,11 +152,12 @@ export function runCancelShutdownTool(
 }
 
 /**
- * Dispatch an explicit update for one named follower to the active trigger's
- * target SHA and branch (#1389).
+ * Retry an update for one named follower that previously failed for the active
+ * trigger's target SHA and branch (#1389).
  *
  * Grant-gated identically to `update`: only holders of the `update` capability
- * may invoke it.
+ * may invoke it. Refuses while a leader maintenance shutdown is pending or when
+ * the follower has no recorded failure for the active trigger.
  */
 export function runUpdateFollowerTool(
   toolDeps: UpdateToolDeps,
@@ -167,6 +168,12 @@ export function runUpdateFollowerTool(
     return {
       ok: false,
       message: `'update_follower' requires the '${UPDATE_MCP_NAME}' capability — refusing to run it for '${selfId}'.`,
+    };
+  }
+  if (toolDeps.maintenanceShutdown.isPending()) {
+    return {
+      ok: false,
+      message: "A maintenance shutdown is currently in progress — refusing follower update retry.",
     };
   }
   const normalizedFollowerId = followerId.trim();
@@ -182,11 +189,24 @@ export function runUpdateFollowerTool(
       message: "Follower gateway is not enabled on this leader.",
     };
   }
-  const trigger = toolDeps.followerUpdate.getActiveTrigger();
-  if (!trigger) {
+  const triggerLoad = toolDeps.followerUpdate.readTrigger();
+  if (triggerLoad.kind === "absent") {
     return {
       ok: false,
       message: "No active follower update trigger — nothing to retry.",
+    };
+  }
+  if (triggerLoad.kind === "invalid") {
+    return {
+      ok: false,
+      message: `Follower update trigger is invalid: ${triggerLoad.reason}`,
+    };
+  }
+  const { trigger } = triggerLoad;
+  if (!toolDeps.followerUpdate.hasFailed(normalizedFollowerId, trigger.targetSha)) {
+    return {
+      ok: false,
+      message: `Follower '${normalizedFollowerId}' has no recorded failure for active target ${shortSha(trigger.targetSha)} — refusing to retry.`,
     };
   }
   try {
@@ -196,8 +216,6 @@ export function runUpdateFollowerTool(
     });
     return {
       ok: true,
-      followerId: normalizedFollowerId,
-      updateStatus,
       message: JSON.stringify(
         { ok: true, followerId: normalizedFollowerId, updateStatus },
         null,
@@ -217,7 +235,7 @@ export function runUpdateFollowerTool(
  * - `update`: pull, build, drain, and restart (existing)
  * - `shutdown`: graceful drain and shutdown for maintenance without pulling/rebuilding (#1225)
  * - `cancel_shutdown`: cancel a pending graceful shutdown request (#1225)
- * - `update_follower`: retry or trigger an update for one named follower at the active trigger (#1389)
+ * - `update_follower`: retry a failed update for one named follower at the active trigger (#1389)
  *
  * **One instance per granted actor**, with `selfId` baked into the endpoint
  * (like every mesh endpoint), so "who is acting" is unspoofable.
@@ -305,11 +323,11 @@ export function createUpdateMcpServer(toolDeps: UpdateToolDeps, selfId: string):
   server.registerTool(
     "update_follower",
     {
-      title: "Retry or trigger update for a single follower",
+      title: "Retry update for a failed follower",
       description:
-        "Dispatch an update for one named follower to the active leader update trigger's target SHA and branch. Uses the same path as the operator follower-update route (drain, single-flight, and status reporting), allowing an 'update'-capability holder to retry a follower whose automatic update previously failed after the host is repaired. Requires the 'update' capability.",
+        "Retry an update for one named follower whose automatic update previously failed for the active leader update trigger's target SHA and branch. Refuses unless the reconciler has a recorded failure for that follower against the active trigger. Uses the same path as the operator follower-update route (drain, single-flight, and status reporting). Requires the 'update' capability.",
       inputSchema: {
-        follower_id: z.string().min(1).describe("ID of the connected follower to update"),
+        follower_id: z.string().min(1).describe("ID of the connected follower to retry"),
       },
     },
     async (args) => {

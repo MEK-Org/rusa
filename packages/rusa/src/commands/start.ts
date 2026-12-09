@@ -2697,120 +2697,122 @@ async function composeStart(
       console.warn("[update] error sink writer unavailable — lifecycle pings disabled");
     }
 
-    updateToolDepsFor = (selfId) => ({
-      plan: { branch: deployBranch, drainTimeoutMs: UPDATE_DRAIN_TIMEOUT_MS },
-      hasCapability: (actorId, capability) => mesh.hasActiveCapability(actorId, capability),
-      maintenanceShutdown,
-      followerUpdate: followerHub
-        ? {
-            getActiveTrigger: () => followerTriggerStore.getActiveTrigger(),
-            updateFollower: (followerId, opts) => {
-              if (!followerHub) throw new Error("Follower gateway not enabled");
-              return followerHub.updateFollower(followerId, opts);
-            },
-          }
-        : undefined,
-      deps: {
-        git: new GitRunner(repoRoot),
-        build: restoringReadsOnRollback(
-          new BuildRunner(
-            packageDir,
-            { installMs: UPDATE_INSTALL_TIMEOUT_MS, buildMs: UPDATE_BUILD_TIMEOUT_MS },
-            (m) => console.log(m)
-          ),
-          () => restoreDbReads()
-        ),
-        coordinator: new SystemdCoordinatorRestarter({
-          cliPath: join(packageDir, "dist", "cli.js"),
-          dialedSocketPath: coordinatorSocketPath,
-          log: (m) => log.info("update_coordinator", { detail: m }),
-        }),
-        drain: new MeshDrainer(
-          gracefulShutdown,
-          () => mesh.runningThreadIds(),
-          selfId,
-          500,
-          () => {
-            mesh.cancelQueuedRuns();
-          }
-        ),
-        onRestarting: async (newSha, branch, subject) => {
-          requestedRestartTransitionId = undefined;
-          requestedRestartTransitionId = await recordAndAnnounceRequestedRestart({
-            lifecycle: serviceLifecycleStore,
-            entries: selectedInboxEntriesForActor(selfId),
-            chatClient: chatClient ?? undefined,
-            targetSha: newSha,
-            branch,
-            subject,
-            onWarning: (event, fields) => log.warn(event, fields),
-          });
-        },
-        onCommitted: (newSha, branch) => {
-          try {
-            followerTriggerStore.createTrigger({
-              targetSha: newSha,
-              branch,
-            });
-            log.info("follower_update_trigger_persisted", {
-              targetSha: newSha,
-              branch,
-            });
-          } catch (tErr) {
-            log.warn("follower_update_trigger_persist_failed", {
-              targetSha: newSha,
-              branch,
-              err: tErr,
-            });
-          }
-        },
-        notify: sendErrorSink
+    updateToolDepsFor = (selfId) => {
+      const hub = followerHub;
+      return {
+        plan: { branch: deployBranch, drainTimeoutMs: UPDATE_DRAIN_TIMEOUT_MS },
+        hasCapability: (actorId, capability) => mesh.hasActiveCapability(actorId, capability),
+        maintenanceShutdown,
+        followerUpdate: hub
           ? {
-              notify: sendErrorSink,
+              readTrigger: () => followerTriggerStore.read(),
+              hasFailed: (followerId, targetSha) =>
+                followerTriggerStore.hasFailed(followerId, targetSha),
+              updateFollower: (followerId, opts) => hub.updateFollower(followerId, opts),
             }
           : undefined,
-        // Chat-independent durable marker for the worst states (e.g. a failed
-        // rollback) — same file the boot-flap alert appends to.
-        alertMarker: (text: string) => {
-          try {
-            mkdirSync(join(mcHome, "alerts"), { recursive: true });
+        deps: {
+          git: new GitRunner(repoRoot),
+          build: restoringReadsOnRollback(
+            new BuildRunner(
+              packageDir,
+              { installMs: UPDATE_INSTALL_TIMEOUT_MS, buildMs: UPDATE_BUILD_TIMEOUT_MS },
+              (m) => console.log(m)
+            ),
+            () => restoreDbReads()
+          ),
+          coordinator: new SystemdCoordinatorRestarter({
+            cliPath: join(packageDir, "dist", "cli.js"),
+            dialedSocketPath: coordinatorSocketPath,
+            log: (m) => log.info("update_coordinator", { detail: m }),
+          }),
+          drain: new MeshDrainer(
+            gracefulShutdown,
+            () => mesh.runningThreadIds(),
+            selfId,
+            500,
+            () => {
+              mesh.cancelQueuedRuns();
+            }
+          ),
+          onRestarting: async (newSha, branch, subject) => {
+            requestedRestartTransitionId = undefined;
+            requestedRestartTransitionId = await recordAndAnnounceRequestedRestart({
+              lifecycle: serviceLifecycleStore,
+              entries: selectedInboxEntriesForActor(selfId),
+              chatClient: chatClient ?? undefined,
+              targetSha: newSha,
+              branch,
+              subject,
+              onWarning: (event, fields) => log.warn(event, fields),
+            });
+          },
+          onCommitted: (newSha, branch) => {
+            try {
+              followerTriggerStore.createTrigger({
+                targetSha: newSha,
+                branch,
+              });
+              log.info("follower_update_trigger_persisted", {
+                targetSha: newSha,
+                branch,
+              });
+            } catch (tErr) {
+              log.warn("follower_update_trigger_persist_failed", {
+                targetSha: newSha,
+                branch,
+                err: tErr,
+              });
+            }
+          },
+          notify: sendErrorSink
+            ? {
+                notify: sendErrorSink,
+              }
+            : undefined,
+          // Chat-independent durable marker for the worst states (e.g. a failed
+          // rollback) — same file the boot-flap alert appends to.
+          alertMarker: (text: string) => {
+            try {
+              mkdirSync(join(mcHome, "alerts"), { recursive: true });
+              appendFileSync(
+                join(mcHome, "alerts", "last-failure.txt"),
+                `[${new Date().toISOString()}] ${text}\n`,
+                "utf8"
+              );
+            } catch {
+              /* best-effort marker */
+            }
+          },
+          recordAction: (text: string) => {
+            mkdirSync(join(mcHome, "audit"), { recursive: true });
             appendFileSync(
-              join(mcHome, "alerts", "last-failure.txt"),
+              join(mcHome, "audit", "update.log"),
               `[${new Date().toISOString()}] ${text}\n`,
               "utf8"
             );
-          } catch {
-            /* best-effort marker */
-          }
+          },
+          // A successful self-update is a committed mesh shutdown; route through
+          // shutdown("deploy") so all disposers are released in reverse order.
+          // The updater's exit code wins (it asks for 0: a committed deploy is
+          // a clean unit stop, not a failed one). If the pre-commit stop
+          // throws, shutdown never commits and the orchestrator has already
+          // reported restarting — log it (the detached rejection would
+          // otherwise be unhandled) and stay up so a later signal retries,
+          // exactly like the signal path.
+          exit: (code) => {
+            shutdown("deploy", code).catch((err) =>
+              log.error("shutdown_not_committed", {
+                err,
+                reason: "deploy",
+                action: "self-update restart aborted before commit; the service is still running",
+              })
+            );
+          },
+          log: (m) => console.log(m),
         },
-        recordAction: (text: string) => {
-          mkdirSync(join(mcHome, "audit"), { recursive: true });
-          appendFileSync(
-            join(mcHome, "audit", "update.log"),
-            `[${new Date().toISOString()}] ${text}\n`,
-            "utf8"
-          );
-        },
-        // A successful self-update is a committed mesh shutdown; route through
-        // shutdown("deploy") so all disposers are released in reverse order.
-        // The updater's exit code wins (it asks for 0: a committed deploy is
-        // a clean unit stop, not a failed one). If the pre-commit stop
-        // throws, shutdown never commits and the orchestrator has already
-        // reported restarting — log it (the detached rejection would
-        // otherwise be unhandled) and stay up so a later signal retries,
-        // exactly like the signal path.
-        exit: (code) => {
-          shutdown("deploy", code).catch((err) =>
-            log.error("shutdown_not_committed", {
-              err,
-              reason: "deploy",
-              action: "self-update restart aborted before commit; the service is still running",
-            })
-          );
-        },
-        log: (m) => console.log(m),
-      },
-    });
+      };
+    };
   } catch (err) {
     console.warn(
       `[update] self-update tool not mounted: ${err instanceof Error ? err.message : String(err)}`
