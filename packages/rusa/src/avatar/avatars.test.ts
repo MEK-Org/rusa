@@ -370,8 +370,7 @@ describe("with an isolated RUSA_HOME", () => {
 
       const body = JSON.parse(init?.body as string);
       expect(body.generationConfig.imageConfig).toEqual({
-        aspectRatio: "1:1",
-        imageSize: "1K",
+        imageSize: "512x512",
       });
 
       const cached = readAvatar(UUID);

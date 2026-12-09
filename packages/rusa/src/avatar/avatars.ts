@@ -50,11 +50,19 @@ const ROOT_AVATAR_CANDIDATES = [
 
 /**
  * Gemini image model: Nano Banana 3, served on both the `generateContent` and
- * Interactions APIs. Square output via `imageConfig.aspectRatio`; its smallest
- * size tier is `1K` (1024x1024), since the earlier model's 512 tier does not
- * exist here.
+ * Interactions APIs.
  */
 const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
+
+/**
+ * Requested avatar dimensions. The `<width>x<height>` form comes from the API's
+ * own `INVALID_ARGUMENT` error message rather than the published size tier list
+ * (`1K`/`2K`/`4K`/`8K`), and `aspectRatio` must be omitted when custom pixel
+ * dimensions are set (the API returns 400 if both are sent). If the API stops
+ * accepting this value, the non-2xx response surfaces as an error — no silent
+ * fallback to `1K`.
+ */
+const GEMINI_IMAGE_SIZE = "512x512";
 
 /** The parts of a `generateContent` response the avatar path reads. */
 interface GeminiImageResponse {
@@ -163,12 +171,11 @@ async function callGeminiImage(apiKey: string, prompt: string, actorId: string):
         headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          // Native square output at the cheapest tier. The dashboard scales the
-          // circular avatar itself, so no server-side downscale is needed.
+          // Custom 512x512 square output; `aspectRatio` is omitted because the
+          // API rejects it alongside `<width>x<height>` dimensions.
           generationConfig: {
             imageConfig: {
-              aspectRatio: "1:1",
-              imageSize: "1K",
+              imageSize: GEMINI_IMAGE_SIZE,
             },
           },
         }),
