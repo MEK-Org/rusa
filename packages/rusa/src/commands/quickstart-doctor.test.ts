@@ -75,7 +75,7 @@ const passingCommands: Record<string, CommandResult> = {
   "node --version": ok("v20.19.0\n"),
   "pnpm --version": ok("10.29.3\n"),
   "fvm --version": ok("3.2.1\n"),
-  "fvm flutter --version": ok("Flutter 3.50.2\n"),
+  "fvm flutter --version": ok("Flutter 3.24.0\n"),
   "docker info": ok("Server Version: 27.0.0\n"),
   "docker compose version": ok("Docker Compose version v2.29.0\n"),
   "git --version": ok("git version 2.45.0\n"),
@@ -271,13 +271,13 @@ describe("runQuickstartDoctor", () => {
       deps: deps({
         ...passingCommands,
         "fvm --version": enoent("fvm"),
-        "flutter --version": ok("Flutter 3.50.3\n"),
+        "flutter --version": ok("Flutter 3.24.2\n"),
       }),
     });
 
     expect(results.find((result) => result.name === "flutter/fvm")).toMatchObject({
       status: "pass",
-      message: "flutter 3.50.3 is available.",
+      message: "flutter 3.24.2 is available.",
     });
   });
 
@@ -288,7 +288,7 @@ describe("runQuickstartDoctor", () => {
         {
           ...passingCommands,
           "/Users/operator/fvm/bin/fvm --version": ok("3.2.1\n"),
-          "/Users/operator/fvm/bin/fvm flutter --version": ok("Flutter 3.50.4\n"),
+          "/Users/operator/fvm/bin/fvm flutter --version": ok("Flutter 3.24.3\n"),
         },
         {
           env: { PATH: "/Users/operator/fvm/bin:/usr/local/bin", HOME: "/Users/operator" },
@@ -302,7 +302,7 @@ describe("runQuickstartDoctor", () => {
 
     expect(results.find((result) => result.name === "flutter/fvm")).toMatchObject({
       status: "pass",
-      message: "fvm 3.2.1 is installed; resolved Flutter 3.50.4 is available.",
+      message: "fvm 3.2.1 is installed; resolved Flutter 3.24.3 is available.",
     });
   });
 
@@ -314,7 +314,7 @@ describe("runQuickstartDoctor", () => {
           ...passingCommands,
           "fvm --version": enoent("fvm"),
           "/Users/operator/fvm/bin/fvm --version": ok("3.2.1\n"),
-          "/Users/operator/fvm/bin/fvm flutter --version": ok("Flutter 3.50.5\n"),
+          "/Users/operator/fvm/bin/fvm flutter --version": ok("Flutter 3.24.4\n"),
         },
         {
           env: { PATH: "/usr/local/bin", HOME: "/Users/operator" },
@@ -328,7 +328,7 @@ describe("runQuickstartDoctor", () => {
 
     expect(results.find((result) => result.name === "flutter/fvm")).toMatchObject({
       status: "pass",
-      message: "fvm 3.2.1 is installed; resolved Flutter 3.50.5 is available.",
+      message: "fvm 3.2.1 is installed; resolved Flutter 3.24.4 is available.",
     });
   });
 

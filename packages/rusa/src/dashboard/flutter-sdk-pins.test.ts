@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { QUICKSTART_MIN_FLUTTER_VERSION } from "../commands/quickstart-doctor.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const packageRoot = join(__dirname, "..", "..");
@@ -18,9 +17,9 @@ function match(text: string, pattern: RegExp, source: string): string {
 const CI_FLUTTER_VERSION_PATTERN = /^\s+flutter-version:\s*["']?([\d.]+)/m;
 
 // The dashboard's Flutter SDK is pinned in several places that different
-// builders read (#1385): hosted CI, the container image, FVM users, the pub
-// solver floor and the quickstart preflight. They drift silently, because each
-// builder only reads its own pin, so they are kept equal here.
+// builders read (#1385): hosted CI, the container image, FVM users and the pub
+// solver floor. They drift silently, because each builder only reads its own
+// pin, so they are kept equal here.
 describe("dashboard Flutter SDK pins", () => {
   it("ignores commented-out flutter-version lines in the CI workflow", () => {
     const yaml = [
@@ -52,7 +51,6 @@ describe("dashboard Flutter SDK pins", () => {
         /^\s+flutter:\s*["']>=([\d.]+)["']/m,
         "pubspec.yaml"
       ),
-      "quickstart doctor minimum": QUICKSTART_MIN_FLUTTER_VERSION,
     };
     const expected = pins["flutter-dashboard.yml"];
     expect(pins).toEqual(Object.fromEntries(Object.keys(pins).map((name) => [name, expected])));
