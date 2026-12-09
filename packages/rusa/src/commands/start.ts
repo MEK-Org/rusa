@@ -4216,12 +4216,6 @@ async function composeStart(
     admissionQueue.refresh();
     return resumed;
   };
-  gracefulShutdown.onRequest(() => {
-    mesh.cancelQueuedRuns();
-  });
-  gracefulShutdown.onCancel(() => {
-    resumeAfterHalt();
-  });
   availabilityHolds.start();
   let haltExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   resources.acquire("halt expiry timer", () => {

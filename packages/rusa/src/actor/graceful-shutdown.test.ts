@@ -24,20 +24,4 @@ describe("GracefulShutdown", () => {
     g.cancel(); // idempotent
     expect(g.isShuttingDown()).toBe(false);
   });
-
-  it("notifies onRequest and onCancel listeners and supports unsubscribe", () => {
-    const g = new GracefulShutdown();
-    const events: string[] = [];
-    const offReq = g.onRequest(() => events.push(`req:${g.isShuttingDown()}`));
-    const offCancel = g.onCancel(() => events.push(`cancel:${g.isShuttingDown()}`));
-
-    g.request("maintenance");
-    g.cancel();
-    offReq();
-    offCancel();
-    g.request("again");
-    g.cancel();
-
-    expect(events).toEqual(["req:true", "cancel:false"]);
-  });
 });

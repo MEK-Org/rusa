@@ -21,8 +21,6 @@
 export class GracefulShutdown {
   private shuttingDown = false;
   private why = "";
-  private readonly requestListeners = new Set<() => void>();
-  private readonly cancelListeners = new Set<() => void>();
 
   /** True once a graceful shutdown has been requested (and not cancelled). */
   isShuttingDown(): boolean {
@@ -34,29 +32,10 @@ export class GracefulShutdown {
     return this.why;
   }
 
-  /** Subscribe to shutdown requests (e.g. to cancel queued runs immediately). */
-  onRequest(listener: () => void): () => void {
-    this.requestListeners.add(listener);
-    return () => {
-      this.requestListeners.delete(listener);
-    };
-  }
-
-  /** Subscribe to shutdown cancellations (e.g. to replay cancelled starts on dry-run cancel). */
-  onCancel(listener: () => void): () => void {
-    this.cancelListeners.add(listener);
-    return () => {
-      this.cancelListeners.delete(listener);
-    };
-  }
-
   /** Request graceful shutdown: new runs stop at their next turn boundary. Idempotent. */
   request(reason = ""): void {
     this.shuttingDown = true;
     this.why = reason;
-    for (const listener of this.requestListeners) {
-      listener();
-    }
   }
 
   /**
@@ -68,8 +47,5 @@ export class GracefulShutdown {
   cancel(): void {
     this.shuttingDown = false;
     this.why = "";
-    for (const listener of this.cancelListeners) {
-      listener();
-    }
   }
 }

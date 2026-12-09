@@ -6174,7 +6174,7 @@ export class ActorMesh {
   runningThreadIds(): Set<string> {
     const ids = new Set<string>();
     for (const [id, actor] of this.runs.liveEntries()) {
-      if (actor.isRunning) ids.add(id);
+      if (actor.isRunning || this.admittedRuns.has(id)) ids.add(id);
     }
     return ids;
   }
@@ -6186,11 +6186,6 @@ export class ActorMesh {
       if (actor.isQueued) ids.add(id);
     }
     return ids;
-  }
-
-  /** All post-preflight runs, including queued ones. */
-  activeRunThreadIds(): Set<string> {
-    return new Set([...this.runningThreadIds(), ...this.queuedThreadIds()]);
   }
 
   /**
@@ -6512,6 +6507,7 @@ export class ActorMesh {
         return this.hasRunnableInbox(record.id);
       },
       admitRun: ({ responsive }) => {
+        if (this.isShuttingDown()) return false;
         if (this.runHolds.has(record.id)) {
           this.heldBackRuns.add(record.id);
           return false;

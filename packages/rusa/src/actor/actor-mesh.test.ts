@@ -1157,7 +1157,7 @@ describe("ActorMesh", () => {
      * are doubles. `onResumeWork` mirrors `resumeAfterHalt` apart from its
      * `admissionQueue.refresh()`, because this mesh has no admission queue.
      */
-    function composedShutdown() {
+    function composedShutdown(opts?: { maxConcurrent?: number }) {
       const graceful = new GracefulShutdown();
       let releaseFirstRun!: () => void;
       const firstRunHeld = new Promise<void>((resolve) => {
@@ -1168,6 +1168,7 @@ describe("ActorMesh", () => {
         return {};
       });
       const { mesh, capabilityGrants, tick } = setup({
+        ...(opts?.maxConcurrent !== undefined ? { maxConcurrent: opts.maxConcurrent } : {}),
         isShuttingDown: () => graceful.isShuttingDown(),
         sharedProvider: provider,
         inboxStore: createMemoryInboxStore(),
@@ -1184,14 +1185,22 @@ describe("ActorMesh", () => {
       const notices: string[] = [];
       const exits: Array<{ code: number; activeRuns: string[] }> = [];
       const maintenanceShutdown = new MaintenanceShutdownCoordinator({
-        drain: new MeshDrainer(graceful, () => mesh.activeRunThreadIds(), ""),
+        drain: new MeshDrainer(
+          graceful,
+          () => mesh.runningThreadIds(),
+          "",
+          500,
+          () => {
+            mesh.cancelQueuedRuns();
+          }
+        ),
         notify: {
           notify: async (text) => {
             notices.push(text);
           },
         },
         exit: (code) => {
-          exits.push({ code, activeRuns: [...mesh.activeRunThreadIds()] });
+          exits.push({ code, activeRuns: [...mesh.runningThreadIds()] });
         },
         onResumeWork: () => {
           mesh.resumeCancelledRuns();
@@ -1248,7 +1257,7 @@ describe("ActorMesh", () => {
       await pastDrainPoll();
       expect(h.runsOf(h.idle)).toBe(0);
       expect(h.runsOf(h.active)).toBe(1);
-      expect(h.mesh.activeRunThreadIds().has(h.active)).toBe(true);
+      expect(h.mesh.runningThreadIds().has(h.active)).toBe(true);
       expect(h.exits).toEqual([]);
 
       h.releaseFirstRun();
@@ -1281,7 +1290,7 @@ describe("ActorMesh", () => {
 
       await h.tick();
       expect(h.runsOf(h.idle)).toBe(1);
-      expect(h.mesh.activeRunThreadIds().has(h.active)).toBe(true);
+      expect(h.mesh.runningThreadIds().has(h.active)).toBe(true);
 
       // The abandoned watcher must not commit once the mesh quiesces or the timeout passes.
       h.releaseFirstRun();
@@ -1290,114 +1299,64 @@ describe("ActorMesh", () => {
       expect(h.maintenanceShutdown.isPending()).toBe(false);
     });
 
-    it("cancels queued runs at once on shutdown request and waits only on executing runs (#1396)", async () => {
-      const graceful = new GracefulShutdown();
-      let releaseFirstRun!: () => void;
-      const firstRunHeld = new Promise<void>((resolve) => {
-        releaseFirstRun = resolve;
+    it("cancels queued runs at once on shutdown request, blocks resume while shutting down, and waits only on executing runs (#1396)", async () => {
+      const h = composedShutdown({ maxConcurrent: 1 });
+      h.mesh.sendMessage(h.active, "start first", "root");
+      await h.tick();
+      expect(h.mesh.runningThreadIds()).toEqual(new Set([h.active]));
+
+      h.mesh.sendMessage(h.idle, "wait in queue", "root");
+      await h.tick();
+      expect(h.mesh.queuedThreadIds()).toEqual(new Set([h.idle]));
+      expect(h.runsOf(h.idle)).toBe(0);
+
+      const outcome = await runShutdownTool(h.toolDeps, h.active, {
+        reason: "test shutdown",
+        timeoutSeconds: TIMEOUT_SECONDS,
       });
-      const provider = new FakeProvider(async () => {
-        if (provider.calls.length === 1) await firstRunHeld;
-        return {};
-      });
-      const { mesh, tick } = setup({
-        maxConcurrent: 1,
-        isShuttingDown: () => graceful.isShuttingDown(),
-        sharedProvider: provider,
-        inboxStore: createMemoryInboxStore(),
-      });
-      graceful.onRequest(() => {
-        mesh.cancelQueuedRuns();
-      });
-      graceful.onCancel(() => {
-        mesh.resumeCancelledRuns();
-      });
+      expect(outcome.ok).toBe(true);
+      await h.tick();
+      expect(h.mesh.queuedThreadIds().size).toBe(0);
+      expect(h.mesh.runningThreadIds()).toEqual(new Set([h.active]));
+      expect(h.mesh.resumeCancelledRuns()).toEqual([]);
 
-      const executing = mesh.spawn({ charter: "executing", parentId: "root" });
-      const queued = mesh.spawn({ charter: "queued", parentId: "root" });
-      const runsOf = (id: string) =>
-        provider.calls.filter((call) => call.cwd === `/tmp/${id}`).length;
+      await pastDrainPoll();
+      expect(h.runsOf(h.idle)).toBe(0);
+      expect(h.exits).toEqual([]);
 
-      mesh.sendMessage(executing, "start first", "root");
-      await tick();
-      expect(mesh.runningThreadIds()).toEqual(new Set([executing]));
-
-      mesh.sendMessage(queued, "wait in queue", "root");
-      await tick();
-      expect(mesh.queuedThreadIds()).toEqual(new Set([queued]));
-      expect(runsOf(queued)).toBe(0);
-
-      const drainer = new MeshDrainer(
-        graceful,
-        () => mesh.runningThreadIds(),
-        "",
-        5,
-        () => {
-          mesh.cancelQueuedRuns();
-        }
-      );
-      drainer.engage("test shutdown");
-      await tick();
-      expect(mesh.queuedThreadIds().size).toBe(0);
-      expect(mesh.runningThreadIds()).toEqual(new Set([executing]));
-
-      const drainPromise = drainer.waitForQuiescence(5_000);
-      await vi.advanceTimersByTimeAsync(20);
-      expect(runsOf(queued)).toBe(0);
-
-      releaseFirstRun();
-      await vi.advanceTimersByTimeAsync(20);
-      const drain = await drainPromise;
-      expect(drain.quiesced).toBe(true);
-      expect(runsOf(executing)).toBe(1);
-      expect(runsOf(queued)).toBe(0);
+      h.releaseFirstRun();
+      await pastDrainPoll();
+      expect(h.exits).toEqual([{ code: 0, activeRuns: [] }]);
+      expect(h.runsOf(h.active)).toBe(1);
+      expect(h.runsOf(h.idle)).toBe(0);
     });
 
-    it("replays cancelled queued starts when GracefulShutdown.cancel() runs (#1396)", async () => {
-      const graceful = new GracefulShutdown();
-      let releaseFirstRun!: () => void;
-      const firstRunHeld = new Promise<void>((resolve) => {
-        releaseFirstRun = resolve;
-      });
-      const provider = new FakeProvider(async () => {
-        if (provider.calls.length === 1) await firstRunHeld;
-        return {};
-      });
-      const { mesh, tick } = setup({
-        maxConcurrent: 1,
-        isShuttingDown: () => graceful.isShuttingDown(),
-        sharedProvider: provider,
-        inboxStore: createMemoryInboxStore(),
-      });
-      graceful.onRequest(() => {
-        mesh.cancelQueuedRuns();
-      });
-      graceful.onCancel(() => {
-        mesh.resumeCancelledRuns();
-      });
+    it("replays cancelled queued starts when maintenance shutdown is cancelled (#1396)", async () => {
+      const h = composedShutdown({ maxConcurrent: 1 });
+      h.mesh.sendMessage(h.active, "start first", "root");
+      await h.tick();
+      h.mesh.sendMessage(h.idle, "wait in queue", "root");
+      await h.tick();
+      expect(h.mesh.queuedThreadIds()).toEqual(new Set([h.idle]));
 
-      const executing = mesh.spawn({ charter: "executing", parentId: "root" });
-      const queued = mesh.spawn({ charter: "queued", parentId: "root" });
-      const runsOf = (id: string) =>
-        provider.calls.filter((call) => call.cwd === `/tmp/${id}`).length;
+      const outcome = await runShutdownTool(h.toolDeps, h.active, {
+        reason: "dry-run shutdown",
+        timeoutSeconds: TIMEOUT_SECONDS,
+      });
+      expect(outcome.ok).toBe(true);
+      await h.tick();
+      expect(h.mesh.queuedThreadIds().size).toBe(0);
+      expect(h.mesh.resumeCancelledRuns()).toEqual([]);
 
-      mesh.sendMessage(executing, "start first", "root");
-      await tick();
-      mesh.sendMessage(queued, "wait in queue", "root");
-      await tick();
-      expect(mesh.queuedThreadIds()).toEqual(new Set([queued]));
+      h.releaseFirstRun();
+      await h.tick();
+      expect(h.runsOf(h.idle)).toBe(0);
 
-      graceful.request("dry-run shutdown");
-      await tick();
-      expect(mesh.queuedThreadIds().size).toBe(0);
-
-      releaseFirstRun();
-      await tick();
-      expect(runsOf(queued)).toBe(0);
-
-      graceful.cancel();
-      await tick();
-      expect(runsOf(queued)).toBe(1);
+      const cancelled = runCancelShutdownTool(h.toolDeps, h.active, "abort dry run");
+      expect(cancelled.ok).toBe(true);
+      await h.tick();
+      expect(h.runsOf(h.idle)).toBe(1);
+      expect(h.exits).toEqual([]);
     });
   });
 
@@ -6323,7 +6282,6 @@ describe("ActorMesh", () => {
 
     expect(mesh.runningThreadIds()).toEqual(new Set([w1]));
     expect(mesh.queuedThreadIds()).toEqual(new Set([w2]));
-    expect(mesh.activeRunThreadIds()).toEqual(new Set([w1, w2]));
 
     d.releaseAll();
     await tick();
