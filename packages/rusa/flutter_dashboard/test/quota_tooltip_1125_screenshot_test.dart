@@ -2,7 +2,7 @@
 // before image is generated from the staging revision of this same widget path.
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/models.dart';
 import 'package:rusa_dashboard/store.dart';

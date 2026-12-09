@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 
 import '../link_opener.dart';
 import '../dashboard_timing.dart';

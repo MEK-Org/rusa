@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 /// The dashboard's upper-left brand mark: the simplified operator-supplied

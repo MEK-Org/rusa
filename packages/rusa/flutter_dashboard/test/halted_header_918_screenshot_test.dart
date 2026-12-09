@@ -11,7 +11,7 @@
 // It writes `screenshots/918_halted_header_<viewport>_<before|after>.png`.
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/store.dart';
 import 'package:rusa_dashboard/theme.dart';

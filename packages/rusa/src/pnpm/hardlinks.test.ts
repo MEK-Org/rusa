@@ -13,7 +13,7 @@ describe("pnpm hardlink invariant", () => {
     }
   });
 
-  function fixture() {
+  async function fixture() {
     const root = mkdtempSync(join(tmpdir(), "mc-pnpm-hardlinks-"));
     tempDirs.push(root);
     const projectDir = join(root, "project");
@@ -30,16 +30,16 @@ describe("pnpm hardlink invariant", () => {
     mkdirSync(join(storeDir, "files"), { recursive: true });
     const file = join(packageDir, "index.js");
     writeFileSync(file, "module.exports = leftPad;\n");
-    const storeFile = pnpmStoreFileForContent(file, storeDir);
+    const storeFile = await pnpmStoreFileForContent(file, storeDir);
     mkdirSync(dirname(storeFile), { recursive: true });
     writeFileSync(storeFile, "module.exports = leftPad;\n");
     return { projectDir, storeDir, file, storeFile };
   }
 
-  it("reports copied package files", () => {
-    const { projectDir, storeDir, file } = fixture();
+  it("reports copied package files", async () => {
+    const { projectDir, storeDir, file } = await fixture();
 
-    const result = checkPnpmHardlinks({ projectDir, storeDir });
+    const result = await checkPnpmHardlinks({ projectDir, storeDir });
 
     expect(result.sampled).toBe(1);
     expect(result.problems).toEqual([
@@ -47,10 +47,10 @@ describe("pnpm hardlink invariant", () => {
     ]);
   });
 
-  it("atomically replaces copied files with hardlinks to the store", () => {
-    const { projectDir, storeDir, file, storeFile } = fixture();
+  it("atomically replaces copied files with hardlinks to the store", async () => {
+    const { projectDir, storeDir, file, storeFile } = await fixture();
 
-    const result = relinkPnpmProject({ projectDir, storeDir });
+    const result = await relinkPnpmProject({ projectDir, storeDir });
 
     expect(result).toEqual(
       expect.objectContaining({
@@ -66,6 +66,6 @@ describe("pnpm hardlink invariant", () => {
     const store = statSync(storeFile);
     expect(installed.ino).toBe(store.ino);
     expect(installed.nlink).toBeGreaterThan(1);
-    expect(checkPnpmHardlinks({ projectDir, storeDir }).problems).toEqual([]);
+    expect((await checkPnpmHardlinks({ projectDir, storeDir })).problems).toEqual([]);
   });
 });

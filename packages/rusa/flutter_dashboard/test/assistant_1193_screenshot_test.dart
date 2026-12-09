@@ -3,7 +3,7 @@
 // and held), and the assist screen recording to root. All data is
 // synthetic; no API is called.
 // Run: flutter test test/assistant_1193_screenshot_test.dart
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/assistant_page.dart';
 import 'package:rusa_dashboard/assistant_platform.dart';

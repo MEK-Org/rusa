@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:goals_core/model.dart' show Goal, GoalPath, getDocumentEntry;
 import 'package:goals_core/sync.dart' show DocumentContentsEntry;
 

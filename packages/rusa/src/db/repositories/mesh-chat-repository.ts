@@ -39,6 +39,68 @@ interface MeshChatRow {
   responsive_reason?: string | null;
 }
 
+/**
+ * Pairwise conversation read, one branch per direction, merged in
+ * `(ts DESC, id DESC)` order (#1364). With `idx_mesh_chat_sender_recipient_ts_id`
+ * each branch seeks `(sender_id, recipient_id)` and already walks the
+ * conversation in sort order, so SQLite reads at most `limit` rows per
+ * direction instead of scanning `mesh_chat` and sorting all of it.
+ *
+ * Per-branch `LIMIT ?` is lossless: a row in the merged top-N ranks no worse
+ * than N within its own direction, so each branch only needs its own top-N
+ * before the outer merge re-sorts both. Module-level so the plan-pinning test
+ * explains exactly the statement production runs.
+ */
+export const MESH_CHAT_PAIR_CONVERSATION_QUERY = `
+  SELECT * FROM (
+    SELECT * FROM mesh_chat
+    WHERE sender_id = ? AND recipient_id = ?
+    ORDER BY ts DESC, id DESC
+    LIMIT ?
+  )
+  UNION ALL
+  SELECT * FROM (
+    SELECT * FROM mesh_chat
+    WHERE sender_id = ? AND recipient_id = ?
+    ORDER BY ts DESC, id DESC
+    LIMIT ?
+  )
+  ORDER BY ts DESC, id DESC
+  LIMIT ?`;
+
+/**
+ * Self-conversation read (`actorId === peerId`): both UNION ALL branches
+ * above would describe the same row set and duplicate every self-message, so
+ * the pair query collapses to one direction.
+ */
+export const MESH_CHAT_SELF_CONVERSATION_QUERY = `
+  SELECT * FROM mesh_chat
+  WHERE sender_id = ? AND recipient_id = ?
+  ORDER BY ts DESC, id DESC
+  LIMIT ?`;
+
+/**
+ * The dashboard chat-history page (`listChatByActors`): messages among a set
+ * of actors, newest first by `rowid`, `before` paging backward.
+ *
+ * `NOT INDEXED` keeps this reader on its rowid walk: a reverse scan, or a
+ * `rowid < ?` seek with `before`, that stops at `limit + 1` matches. Without
+ * it SQLite picks `idx_mesh_chat_sender_recipient_ts_id` (#1364), fetches
+ * every row of each `(sender, recipient)` combination and sorts them all in a
+ * temp b-tree, so a busy pair's whole history would be read on the leader
+ * thread for each page. That index was built for `listForActor`'s pairwise
+ * read only. Exported so the plan-pinning test explains the exact statement.
+ */
+export function meshChatByActorsQuery(actorCount: number, withBefore: boolean): string {
+  const placeholders = Array.from({ length: actorCount }, () => "?").join(", ");
+  return `
+    SELECT rowid, *
+    FROM mesh_chat NOT INDEXED
+    WHERE sender_id IN (${placeholders}) AND recipient_id IN (${placeholders})
+      AND sender_id != recipient_id${withBefore ? "\n      AND rowid < ?" : ""}
+    ORDER BY rowid DESC LIMIT ?`;
+}
+
 /** Append-only data access for the `mesh_chat` table. */
 export class MeshChatRepository {
   constructor(private readonly db: Database.Database) {}
@@ -88,23 +150,26 @@ export class MeshChatRepository {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
       throw new Error("mesh chat limit must be between 1 and 100");
     }
-    const peerClause = opts.peerId
-      ? ` AND ((sender_id = ? AND recipient_id = ?)
-               OR (sender_id = ? AND recipient_id = ?))`
-      : "";
-    const params: Array<string | number> = [actorId, actorId];
+    let rows: MeshChatRow[];
     if (opts.peerId) {
-      params.push(actorId, opts.peerId, opts.peerId, actorId);
+      const peerId = opts.peerId;
+      rows = (
+        actorId === peerId
+          ? this.db.prepare(MESH_CHAT_SELF_CONVERSATION_QUERY).all(actorId, peerId, limit)
+          : this.db
+              .prepare(MESH_CHAT_PAIR_CONVERSATION_QUERY)
+              .all(actorId, peerId, limit, peerId, actorId, limit, limit)
+      ) as MeshChatRow[];
+    } else {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM mesh_chat
+           WHERE (sender_id = ? OR recipient_id = ?)
+           ORDER BY ts DESC, id DESC
+           LIMIT ?`
+        )
+        .all(actorId, actorId, limit) as MeshChatRow[];
     }
-    params.push(limit);
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM mesh_chat
-         WHERE (sender_id = ? OR recipient_id = ?)${peerClause}
-         ORDER BY ts DESC, id DESC
-         LIMIT ?`
-      )
-      .all(...params) as MeshChatRow[];
     return rows.map(toMeshChat);
   }
 
@@ -158,21 +223,10 @@ export class MeshChatRepository {
     const { limit } = opts;
     if (actorIds.length === 0 || limit <= 0) return { chat: [], nextCursor: null };
 
-    const actorPlaceholders = actorIds.map(() => "?").join(", ");
     const params: (string | number)[] = [...actorIds, ...actorIds];
-    let sql = `
-      SELECT rowid, * 
-      FROM mesh_chat
-      WHERE sender_id IN (${actorPlaceholders}) AND recipient_id IN (${actorPlaceholders})
-        AND sender_id != recipient_id
-    `;
-
-    if (opts.before != null) {
-      sql += ` AND rowid < ?`;
-      params.push(opts.before);
-    }
-    sql += ` ORDER BY rowid DESC LIMIT ?`;
+    if (opts.before != null) params.push(opts.before);
     params.push(limit + 1);
+    const sql = meshChatByActorsQuery(actorIds.length, opts.before != null);
 
     const rows = this.db.prepare(sql).all(...params) as (MeshChatRow & { rowid: number })[];
     const hasMore = rows.length > limit;

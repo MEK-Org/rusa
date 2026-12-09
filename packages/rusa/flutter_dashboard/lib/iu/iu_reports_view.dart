@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import '../store.dart';
 import '../theme.dart';
 import 'simple_markdown.dart';

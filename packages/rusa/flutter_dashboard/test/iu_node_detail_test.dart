@@ -7,7 +7,7 @@
 // to a per-node "Content unavailable" placeholder (distinct from a node with no body); the empty
 // state; close clears selection; and `onSelected` drives the split. The externalized cases use
 // the REAL text-less shape (NOT inline) — the trap that masked the original blank-content bug.
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:goals_core/model.dart' show Goal, GoalPath;
 import 'package:goals_core/sync.dart' show DocumentContentsEntry;

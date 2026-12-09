@@ -170,7 +170,7 @@ describe("Pi RPC portable invocation spike", () => {
       toolName: "bash",
       args: { command: "git status" },
     });
-    // Pi 0.99.2 reports provider failure as message_end with a structured stopReason.
+    // Pi 1.4.0 reports provider failure as message_end with a structured stopReason.
     assistant(f.invocation, { stopReason: "error", errorMessage: "SECRET 400 upstream text" });
     wire(f.invocation, { type: "agent_settled" });
 

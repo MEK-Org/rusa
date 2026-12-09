@@ -13,7 +13,7 @@
 
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/dashboard_url.dart';
 import 'package:rusa_dashboard/store.dart';
