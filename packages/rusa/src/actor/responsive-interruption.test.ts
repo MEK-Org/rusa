@@ -466,6 +466,26 @@ describe("RESPONSIVE_INTERRUPTION_QUESTION", () => {
     );
     expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain("pending are unread context");
   });
+
+  it("tests whether the arrival changes the current work now, not whether it is related", () => {
+    expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
+      "changes what the current work should do right now"
+    );
+    expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain("Additional work should wait");
+    expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain("asks to be handled later");
+  });
+
+  it("carries the explicit [queue] and [interrupt] cue rules", () => {
+    expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
+      "If the arriving item carries the cue [queue], it should wait"
+    );
+    expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
+      "If it carries the cue [interrupt], it should interrupt"
+    );
+    expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
+      "An explicit cue from the sender overrides everything below"
+    );
+  });
 });
 
 describe("shadowPrediction", () => {

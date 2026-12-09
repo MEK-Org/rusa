@@ -91,12 +91,21 @@ export type ResponsiveInterruptionCandidateSource = "selected" | "pending";
  */
 export const RESPONSIVE_INTERRUPTION_QUESTION =
   "Should we interrupt the current work for the arriving item?" +
-  " Corrections, cancellations, clarifications, and follow-ups about the current" +
-  " work should interrupt. An item that is clearly unrelated should wait." +
-  " If the relationship is uncertain or the current work is not known, favor" +
-  " interrupting. Use sender and timestamps to interpret the relationship" +
-  " between messages. Candidates marked selected are the current work;" +
-  " candidates marked pending are unread context, not confirmed current work.";
+  " If the arriving item carries the cue [queue], it should wait." +
+  " If it carries the cue [interrupt], it should interrupt." +
+  " An explicit cue from the sender overrides everything below." +
+  " Otherwise, interrupt when the arriving item changes what the current work" +
+  " should do right now: a correction, a cancellation, a request to stop, or a" +
+  " clarification of the work in progress. Additional work should wait, even" +
+  " when it concerns the same subject or comes from the same sender. An item" +
+  ' that itself asks to be handled later (for example "once you\'re done",' +
+  ' "after that", "when you get a chance", "not urgent") should wait.' +
+  " An item that is clearly unrelated should wait." +
+  " If it is unclear whether the item changes the current work, or the current" +
+  " work is not known, favor interrupting. Use sender and timestamps to" +
+  " interpret the relationship between messages. Candidates marked selected" +
+  " are the current work; candidates marked pending are unread context, not" +
+  " confirmed current work.";
 
 /** What a would-interrupt looks like on the arriving Google Chat message. */
 export const SHADOW_INTERRUPT_EMOJI = "✅";

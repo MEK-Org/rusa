@@ -58,8 +58,11 @@ cannot redirect the credential. The request carries model `jev-latest`, the
 resolved incoming and candidate entries (id, inbox source, payload type, text)
 as `state`, and one [Noul](https://docs.typesafe.ai/primitives/noul) question
 named `interruption`: “Should we interrupt the current work for the arriving
-item?” A Noul returns the probability of yes, with no separate confidence
-score. The client accepts only a finite number in [0, 1] from a `noul` answer.
+item?” The question interrupts only when the arrival changes what the current
+work should do right now — additional or explicitly deferred work and clearly
+unrelated items wait — and an explicit `[queue]` or `[interrupt]` cue from the
+sender overrides the rest of the question. A Noul returns the probability of
+yes, with no separate confidence score. The client accepts only a finite number in [0, 1] from a `noul` answer.
 
 The policy interrupts at `interruptProbability >= 0.5`; a lower value queues
 with reason `below_threshold`. This threshold is an initial setting to
