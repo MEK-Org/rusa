@@ -70,7 +70,6 @@ interface GeminiImageResponse {
     content?: {
       parts?: {
         inlineData?: { data?: string };
-        fileData?: { mimeType?: string };
       }[];
     };
   }[];
@@ -197,14 +196,6 @@ async function callGeminiImage(apiKey: string, prompt: string, actorId: string):
   for (const part of parts) {
     const data = part.inlineData?.data;
     if (typeof data === "string" && data.length > 0) return Buffer.from(data, "base64");
-  }
-  // A storage-URI reference is what Cloud Storage output delivery returns; an
-  // API key cannot fetch it, so say so rather than reporting a missing image.
-  const fileData = parts.find((part) => part.fileData)?.fileData;
-  if (fileData) {
-    throw new Error(
-      `gemini image API returned a fileData reference (${fileData.mimeType ?? "unknown type"}) instead of inline image bytes`
-    );
   }
   throw new Error("gemini image API returned no inline image part");
 }

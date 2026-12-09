@@ -429,28 +429,6 @@ describe("with an isolated RUSA_HOME", () => {
     }
   });
 
-  it("names a fileData-only response instead of treating it as a missing image", async () => {
-    const fetchMock = mockGeminiResponse({
-      candidates: [
-        {
-          content: {
-            parts: [
-              { fileData: { mimeType: "image/jpeg", fileUri: "gs://synthetic-bucket/out.jpeg" } },
-            ],
-          },
-        },
-      ],
-    });
-    try {
-      await expect(generateAvatarOnce(UUID, { apiKey: "key" })).rejects.toThrow(
-        "gemini image API returned a fileData reference (image/jpeg) instead of inline image bytes"
-      );
-      expect(existsSync(avatarCachePath(UUID))).toBe(false);
-    } finally {
-      fetchMock.mockRestore();
-    }
-  });
-
   it("settles a lazy attempt as failed with the HTTP status when the key lacks model access", async () => {
     const coordinator = new AvatarGenerationCoordinator();
     const events: AvatarGenerationEvent[] = [];
