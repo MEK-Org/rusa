@@ -8,6 +8,7 @@ import {
   type ProviderModelConfig,
   resolveModelClasses,
   validateModelConfigPool,
+  validateModelConfigPoolWithWarnings,
 } from "./model-config.js";
 
 function configWith(): RusaConfig {
@@ -182,6 +183,47 @@ describe("validateModelConfigPool", () => {
         { portable: true }
       )
     ).toThrow(/model/);
+  });
+
+  it("allowPartial: accepts a partial-bad pool, keeps the bad entry, and returns warnings (#1394)", () => {
+    const result = validateModelConfigPoolWithWarnings(
+      configWith(),
+      [
+        { provider: "missing-provider", model: "gpt-6.1-terra", effort: "xhigh" },
+        { provider: "claude", model: "claude-sonnet-5", effort: "high" },
+      ],
+      { portable: true, allowPartial: true }
+    );
+    expect(result.modelConfig).toEqual([
+      { provider: "missing-provider", model: "gpt-6.1-terra", effort: "xhigh" },
+      { provider: "claude", model: "claude-sonnet-5", effort: "high" },
+    ]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toMatch(/missing-provider/);
+  });
+
+  it("allowPartial: rejects when zero entries resolve (#1394)", () => {
+    expect(() =>
+      validateModelConfigPoolWithWarnings(
+        configWith(),
+        [{ provider: "missing-provider", model: "gpt-6.1-terra" }],
+        { portable: true, allowPartial: true }
+      )
+    ).toThrow(/missing-provider/);
+  });
+
+  it("allowPartial: rejects duplicate unresolved entries (#1394)", () => {
+    expect(() =>
+      validateModelConfigPoolWithWarnings(
+        configWith(),
+        [
+          { provider: "missing-provider", model: "gpt-6.1-terra", effort: "xhigh" },
+          { provider: "missing-provider", model: "gpt-6.1-terra", effort: "xhigh" },
+          { provider: "claude", model: "claude-sonnet-5" },
+        ],
+        { portable: true, allowPartial: true }
+      )
+    ).toThrow(/duplicate entry/);
   });
 });
 

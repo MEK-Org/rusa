@@ -242,24 +242,6 @@ export async function routeRunFailure(
 }
 
 /**
- * Report a child that could not be instantiated (#189). With a parent, the
- * `[spawn failed]` notice spends the same per-child escalation budget as a run
- * failure; without one it goes to the error chat.
- */
-export function routeSpawnFailure(
-  deps: FailureSinkDeps,
-  actorId: string,
-  parentId: string | null | undefined,
-  errorMsg: string
-): void {
-  if (parentId) {
-    sendFailureToParent(deps, parentId, `[spawn failed] ${errorMsg}`, actorId);
-  } else {
-    deps.postToErrorChat?.(`⚠️ ${errorMsg}`);
-  }
-}
-
-/**
  * Deliver a child's failure notice, responsive when the child's escalation
  * budget allows (#189). The budget is spent only after `sendToParent` returns:
  * a throwing delivery reached no one, so it must not cost the next failure its

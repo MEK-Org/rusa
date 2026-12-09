@@ -335,7 +335,7 @@ export function createAgentExecMcpServer(
                 title,
                 context,
               });
-        const warnings = mesh.getModelPoolWarnings(id);
+        const warnings = mesh.consumeSpawnWarnings(id);
         return toolOk({
           thread_id: id,
           ...(warnings.length > 0 ? { model_config_warnings: warnings } : {}),

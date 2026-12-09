@@ -2149,7 +2149,7 @@ describe("ActorMesh", () => {
     );
   });
 
-  it("all-bad spawn rejects without creating an actor; partial-bad spawn succeeds with warnings; all-bad rehydration stays active, fails via standard run error, and recovers in-process (#1394)", async () => {
+  it("all-bad rehydration stays active, preserves scheduled messages, fails via standard run error, and recovers in-process (#1394)", async () => {
     const registry = new InMemoryActorRepository();
     const rootRecord: ActorRecord = {
       id: "root",
@@ -2210,26 +2210,6 @@ describe("ActorMesh", () => {
       actors: registry,
       rootId: "root",
       scheduledMessages,
-      validateSpawn: (req) => {
-        const concrete = assertConcreteModelConfig(req.modelConfig);
-        const list = Array.isArray(concrete) ? concrete : [concrete];
-        const resolved = list.map((e) => ({
-          provider: e.provider,
-          model: e.model ?? "",
-          effort: e.effort,
-        }));
-        const validCount = resolved.filter(
-          (e) => !(catalogRejectsTerra && e.model === "gpt-6.1-terra")
-        ).length;
-        if (resolved.length > 0 && validCount === 0) {
-          throw new Error('rejected "gpt-6.1-terra"');
-        }
-        return resolved;
-      },
-      modelPoolWarnings: (pool) =>
-        pool
-          .filter((e) => catalogRejectsTerra && e.model === "gpt-6.1-terra")
-          .map((e) => `rejected "${e.model}"`),
       createActor: (ctx) =>
         new Actor({
           id: ctx.record.id,
@@ -2279,29 +2259,6 @@ describe("ActorMesh", () => {
     expect(runEnds[0]).toMatchObject({ actorId: "worker-1", success: false });
     expect(runEnds[0]?.error).toMatch(/gpt-6\.1-terra/);
     expect(registry.get("worker-1")?.status).toBe("active");
-
-    // Case 1: Fresh spawn with all-bad pool is rejected and no actor is created.
-    expect(() =>
-      mesh.spawn({
-        charter: "fresh bad worker",
-        parentId: "root",
-        modelConfig: [{ provider: "codex", model: "gpt-6.1-terra" }],
-      })
-    ).toThrow(/gpt-6\.1-terra/);
-    expect(registry.list().filter((r) => r.charter === "fresh bad worker")).toHaveLength(0);
-
-    // Case 2: Fresh spawn with partial-bad pool succeeds and exposes warnings for the bad entry.
-    const partialId = mesh.spawn({
-      charter: "partial bad worker",
-      parentId: "root",
-      context: { type: "portable", mode: "brief" },
-      modelConfig: [
-        { provider: "codex", model: "gpt-6.1-terra" },
-        { provider: "claude", model: "claude-opus-5-5" },
-      ],
-    });
-    expect(registry.get(partialId)?.status).toBe("active");
-    expect(mesh.getModelPoolWarnings(partialId)).toEqual(['rejected "gpt-6.1-terra"']);
 
     // Same-process catalog recovery: worker-1 runs normally without a restart.
     catalogRejectsTerra = false;

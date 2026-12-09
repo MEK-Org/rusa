@@ -62,6 +62,7 @@ import {
   type ModelConfigInput,
   resolveModelClasses,
   validateModelConfigPool,
+  validateModelConfigPoolWithWarnings,
 } from "../providers/model-config.js";
 import type { RunResult } from "../providers/types.js";
 import { InMemoryActorRepository } from "../repositories/in-memory-actor-repository.js";
@@ -6263,5 +6264,72 @@ describe("ancestry-authorized charter and reparent (#1284)", () => {
     expect(registry.get("grandchild")?.parentId).toBe("child-a");
     expect(registry.get("0b2c3d4e-steward")?.parentId).toBe("root");
     expect(registry.get("sibling")?.parentId).toBe("root");
+  });
+});
+
+describe("spawn_actor partial-pool warnings (#1394)", () => {
+  const config = {
+    providers: {
+      claude: { cliCommand: "claude" },
+    },
+  } as unknown as RusaConfig;
+
+  it("includes model_config_warnings on partial-bad spawn, omits on clean spawn, and returns toolError on all-bad spawn", async () => {
+    const { mesh, registry } = setup({
+      validateSpawn: (req) =>
+        validateModelConfigPoolWithWarnings(config, req.modelConfig, {
+          portable: req.context?.type === "portable",
+          allowPartial: true,
+        }),
+    });
+    const root = await connect(createAgentExecMcpServer(mesh, "root", "root"));
+
+    const allBad = (await root.callTool({
+      name: "spawn_actor",
+      arguments: {
+        charter: "all-bad worker",
+        model_config: [{ provider: "missing-provider", model: "gpt-6.1-terra" }],
+        context_mode: "brief",
+      },
+    })) as CallToolResult;
+    expect(allBad.isError).toBe(true);
+    expect(dataOf(allBad)).toMatch(/missing-provider/);
+    expect(registry.list().filter((r) => r.charter === "all-bad worker")).toHaveLength(0);
+
+    const partial = (await root.callTool({
+      name: "spawn_actor",
+      arguments: {
+        charter: "partial-bad worker",
+        model_config: [
+          { provider: "missing-provider", model: "gpt-6.1-terra" },
+          { provider: "claude", model: "claude-opus-5-5" },
+        ],
+        context_mode: "brief",
+      },
+    })) as CallToolResult;
+    expect(partial.isError).toBeFalsy();
+    const partialData = dataOf(partial) as {
+      thread_id: string;
+      model_config_warnings?: string[];
+    };
+    expect(partialData.thread_id).toBeTruthy();
+    expect(partialData.model_config_warnings).toHaveLength(1);
+    expect(partialData.model_config_warnings?.[0]).toMatch(/missing-provider/);
+
+    const clean = (await root.callTool({
+      name: "spawn_actor",
+      arguments: {
+        charter: "clean worker",
+        model_config: [{ provider: "claude", model: "claude-opus-5-5" }],
+        context_mode: "brief",
+      },
+    })) as CallToolResult;
+    expect(clean.isError).toBeFalsy();
+    const cleanData = dataOf(clean) as {
+      thread_id: string;
+      model_config_warnings?: string[];
+    };
+    expect(cleanData.thread_id).toBeTruthy();
+    expect(cleanData.model_config_warnings).toBeUndefined();
   });
 });

@@ -229,6 +229,14 @@ export function validateModelConfigPool(
   input: ModelConfigInput,
   opts: { portable: boolean; allowPartial?: boolean }
 ): ProviderModelConfig[] {
+  return validateModelConfigPoolWithWarnings(config, input, opts).modelConfig;
+}
+
+export function validateModelConfigPoolWithWarnings(
+  config: RusaConfig,
+  input: ModelConfigInput,
+  opts: { portable: boolean; allowPartial?: boolean }
+): { modelConfig: ProviderModelConfig[]; warnings: string[] } {
   const concrete = assertConcreteModelConfig(input);
   const list = Array.isArray(concrete) ? concrete : [concrete];
   if (list.length === 0) {
@@ -306,5 +314,5 @@ export function validateModelConfigPool(
   if (opts.allowPartial && resolvableCount === 0) {
     throw new Error(selectionErrors.join("; "));
   }
-  return validated;
+  return { modelConfig: validated, warnings: selectionErrors };
 }

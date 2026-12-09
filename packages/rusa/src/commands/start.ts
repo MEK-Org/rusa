@@ -290,6 +290,7 @@ import {
   fillModelConfigFromCurrent,
   resolveModelClasses,
   validateModelConfigPool,
+  validateModelConfigPoolWithWarnings,
 } from "../providers/model-config.js";
 import { refreshConfiguredProviderModelCatalogs } from "../providers/model-scrape.js";
 import {
@@ -3287,21 +3288,14 @@ async function composeStart(
       // here, before validation. Spawns arriving via root control retain their
       // original declaration so the mesh can derive class provenance directly,
       // and this call expands that declaration alongside every other spawn path.
-      return validateModelConfigPool(config, resolveModelClasses(modelClasses, req.modelConfig), {
-        portable: req.context?.type === "portable",
-        allowPartial: true,
-      });
-    },
-    modelPoolWarnings: (pool) => {
-      const warnings: string[] = [];
-      for (const candidate of pool) {
-        try {
-          resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
-        } catch (err) {
-          warnings.push(err instanceof Error ? err.message : String(err));
+      return validateModelConfigPoolWithWarnings(
+        config,
+        resolveModelClasses(modelClasses, req.modelConfig),
+        {
+          portable: req.context?.type === "portable",
+          allowPartial: true,
         }
-      }
-      return warnings;
+      );
     },
     validateModel: (record, modelConfig) => {
       // Resolve before filling: fillModelConfigFromCurrent walks tuples, and a

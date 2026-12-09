@@ -627,7 +627,9 @@ interface ActorMeshBaseOptions {
    * id or durable record is created — bounds the pool, enforces portable-only
    * above length one, validates each tuple, and rejects duplicates.
    */
-  validateSpawn?: (req: SpawnRequest) => ProviderModelConfig[];
+  validateSpawn?: (
+    req: SpawnRequest
+  ) => ProviderModelConfig[] | { modelConfig: ProviderModelConfig[]; warnings: string[] };
   /**
    * Placement gate, consulted for every spawn that names an
    * `executionTarget`. Fail-closed by omission: a runtime that cannot place
@@ -640,11 +642,6 @@ interface ActorMeshBaseOptions {
    * `desiredModelConfig` replacement.
    */
   validateModel?: (record: ActorRecord, modelConfig: ModelConfigInput) => ProviderModelConfig[];
-  /**
-   * Optional per-entry diagnostic check for a model pool, returning error
-   * messages for any entries that do not currently resolve (#1394).
-   */
-  modelPoolWarnings?: (pool: readonly RawProviderModelConfig[]) => string[];
   /**
    * Synchronous validator before staging or applying an actor's context mode change.
    */
@@ -964,13 +961,15 @@ export class ActorMesh {
   readonly actors: ActorRepository;
   readonly principals?: PrincipalRepository;
   private readonly createActor: ActorFactory;
-  private readonly validateSpawn?: (req: SpawnRequest) => ProviderModelConfig[];
+  private readonly validateSpawn?: (
+    req: SpawnRequest
+  ) => ProviderModelConfig[] | { modelConfig: ProviderModelConfig[]; warnings: string[] };
   private readonly supportsExecutionTarget?: (target: string) => boolean;
   private readonly validateModel?: (
     record: ActorRecord,
     modelConfig: ModelConfigInput
   ) => ProviderModelConfig[];
-  private readonly modelPoolWarningsFn?: (pool: readonly RawProviderModelConfig[]) => string[];
+  private readonly spawnWarnings = new Map<string, string[]>();
   private readonly validateContext?: (record: ActorRecord, context: ContextConfig) => void;
   /** The execution coordinator: live actors, construction, dispatch, admission. */
   private readonly runs: RunManager;
@@ -1185,7 +1184,6 @@ export class ActorMesh {
     this.validateSpawn = opts.validateSpawn;
     this.supportsExecutionTarget = opts.supportsExecutionTarget;
     this.validateModel = opts.validateModel;
-    this.modelPoolWarningsFn = opts.modelPoolWarnings;
     this.validateContext = opts.validateContext;
     this.grants = opts.capabilityGrants ?? new InMemoryCapabilityGrantStore();
     this.experiments = opts.experimentEnrollments ?? new InMemoryExperimentEnrollmentStore();
@@ -3558,11 +3556,20 @@ export class ActorMesh {
     if (!charter) throw new Error("charter is required");
     this.assertPlacementSupported(req.executionTarget);
     assertSpawnContextSupported(req);
-    const modelConfig = this.validateSpawn?.(req) ?? normalizeModelConfigList(req.modelConfig);
+    const validated = this.validateSpawn?.(req);
+    const modelConfig = Array.isArray(validated)
+      ? validated
+      : validated
+        ? validated.modelConfig
+        : normalizeModelConfigList(req.modelConfig);
+    const spawnWarnings = validated && !Array.isArray(validated) ? validated.warnings : [];
     if (modelConfig.length === 0) {
       throw new Error("modelConfig must declare at least one provider/model entry");
     }
     const id = this.idgen();
+    if (spawnWarnings.length > 0) {
+      this.spawnWarnings.set(id, spawnWarnings);
+    }
     const parentId = req.parentId === null ? null : this.resolveThreadId(req.parentId);
     // Store provenance only when the caller declared a class in modelConfig.
     // The validation gate resolves that reference to this concrete snapshot;
@@ -5945,14 +5952,14 @@ export class ActorMesh {
   }
 
   /**
-   * Return per-entry resolution warnings for an actor's declared model pool,
-   * used to surface non-fatal partial-pool errors on spawn (#1394).
+   * Return and clear per-entry resolution warnings captured during `spawn`
+   * validation, used to surface non-fatal partial-pool errors (#1394).
    */
-  getModelPoolWarnings(id: string): string[] {
-    if (!this.modelPoolWarningsFn) return [];
-    const pool = this.launchModelConfig(id);
-    if (!pool || pool.length === 0) return [];
-    return this.modelPoolWarningsFn(pool);
+  consumeSpawnWarnings(id: string): string[] {
+    const warnings = this.spawnWarnings.get(id);
+    if (!warnings) return [];
+    this.spawnWarnings.delete(id);
+    return warnings;
   }
 
   /** Record a coalesced visible failure at a boot or dispatch refusal site. */
