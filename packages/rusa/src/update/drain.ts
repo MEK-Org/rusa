@@ -62,7 +62,8 @@ export class MeshDrainer implements DrainSeam {
     private readonly graceful: GracefulShutdown,
     private readonly runningThreadIds: () => Set<string>,
     private readonly selfId: string,
-    private readonly intervalMs = 500
+    private readonly intervalMs = 500,
+    private readonly onDrainCheck?: () => void
   ) {}
 
   engage(reason: string): void {
@@ -84,10 +85,16 @@ export class MeshDrainer implements DrainSeam {
     timeoutMs: number,
     opts?: { signal?: AbortSignal }
   ): Promise<{ quiesced: boolean; waitedMs: number }> {
-    return waitForQuiescence(() => this.othersRunning() === 0, {
-      timeoutMs,
-      intervalMs: this.intervalMs,
-      signal: opts?.signal,
-    });
+    return waitForQuiescence(
+      () => {
+        this.onDrainCheck?.();
+        return this.othersRunning() === 0;
+      },
+      {
+        timeoutMs,
+        intervalMs: this.intervalMs,
+        signal: opts?.signal,
+      }
+    );
   }
 }

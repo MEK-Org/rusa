@@ -6188,7 +6188,7 @@ export class ActorMesh {
     return ids;
   }
 
-  /** All post-preflight runs, including queued ones; used by shutdown barriers. */
+  /** All post-preflight runs, including queued ones. */
   activeRunThreadIds(): Set<string> {
     return new Set([...this.runningThreadIds(), ...this.queuedThreadIds()]);
   }
@@ -6313,8 +6313,24 @@ export class ActorMesh {
     return cancelled;
   }
 
-  /** Replay starts canceled by a halt once at least one pool candidate is no longer blocked. */
+  /**
+   * Cancel every currently queued run, retaining each scheduling opportunity for
+   * {@link resumeCancelledRuns}. Used when graceful shutdown engages so the
+   * shutdown barrier waits only on runs that are already executing (#1396).
+   */
+  cancelQueuedRuns(): string[] {
+    const cancelled: string[] = [];
+    for (const [id, actor] of this.runs.liveEntries()) {
+      if (actor.cancelQueuedRun?.()) {
+        cancelled.push(id);
+      }
+    }
+    return cancelled;
+  }
+
+  /** Replay starts canceled by a halt or shutdown once neither blocks the actor. */
   resumeCancelledRuns(): string[] {
+    if (this.isShuttingDown()) return [];
     const resumed: string[] = [];
     for (const [id, actor] of this.runs.liveEntries()) {
       if (!this.allCandidatesHalted(this.launchModelConfig(id)) && actor.resumeCancelledRun?.()) {

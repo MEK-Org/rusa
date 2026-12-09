@@ -1289,6 +1289,116 @@ describe("ActorMesh", () => {
       expect(h.exits).toEqual([]);
       expect(h.maintenanceShutdown.isPending()).toBe(false);
     });
+
+    it("cancels queued runs at once on shutdown request and waits only on executing runs (#1396)", async () => {
+      const graceful = new GracefulShutdown();
+      let releaseFirstRun!: () => void;
+      const firstRunHeld = new Promise<void>((resolve) => {
+        releaseFirstRun = resolve;
+      });
+      const provider = new FakeProvider(async () => {
+        if (provider.calls.length === 1) await firstRunHeld;
+        return {};
+      });
+      const { mesh, tick } = setup({
+        maxConcurrent: 1,
+        isShuttingDown: () => graceful.isShuttingDown(),
+        sharedProvider: provider,
+        inboxStore: createMemoryInboxStore(),
+      });
+      graceful.onRequest(() => {
+        mesh.cancelQueuedRuns();
+      });
+      graceful.onCancel(() => {
+        mesh.resumeCancelledRuns();
+      });
+
+      const executing = mesh.spawn({ charter: "executing", parentId: "root" });
+      const queued = mesh.spawn({ charter: "queued", parentId: "root" });
+      const runsOf = (id: string) =>
+        provider.calls.filter((call) => call.cwd === `/tmp/${id}`).length;
+
+      mesh.sendMessage(executing, "start first", "root");
+      await tick();
+      expect(mesh.runningThreadIds()).toEqual(new Set([executing]));
+
+      mesh.sendMessage(queued, "wait in queue", "root");
+      await tick();
+      expect(mesh.queuedThreadIds()).toEqual(new Set([queued]));
+      expect(runsOf(queued)).toBe(0);
+
+      const drainer = new MeshDrainer(
+        graceful,
+        () => mesh.runningThreadIds(),
+        "",
+        5,
+        () => {
+          mesh.cancelQueuedRuns();
+        }
+      );
+      drainer.engage("test shutdown");
+      await tick();
+      expect(mesh.queuedThreadIds().size).toBe(0);
+      expect(mesh.runningThreadIds()).toEqual(new Set([executing]));
+
+      const drainPromise = drainer.waitForQuiescence(5_000);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(runsOf(queued)).toBe(0);
+
+      releaseFirstRun();
+      await vi.advanceTimersByTimeAsync(20);
+      const drain = await drainPromise;
+      expect(drain.quiesced).toBe(true);
+      expect(runsOf(executing)).toBe(1);
+      expect(runsOf(queued)).toBe(0);
+    });
+
+    it("replays cancelled queued starts when GracefulShutdown.cancel() runs (#1396)", async () => {
+      const graceful = new GracefulShutdown();
+      let releaseFirstRun!: () => void;
+      const firstRunHeld = new Promise<void>((resolve) => {
+        releaseFirstRun = resolve;
+      });
+      const provider = new FakeProvider(async () => {
+        if (provider.calls.length === 1) await firstRunHeld;
+        return {};
+      });
+      const { mesh, tick } = setup({
+        maxConcurrent: 1,
+        isShuttingDown: () => graceful.isShuttingDown(),
+        sharedProvider: provider,
+        inboxStore: createMemoryInboxStore(),
+      });
+      graceful.onRequest(() => {
+        mesh.cancelQueuedRuns();
+      });
+      graceful.onCancel(() => {
+        mesh.resumeCancelledRuns();
+      });
+
+      const executing = mesh.spawn({ charter: "executing", parentId: "root" });
+      const queued = mesh.spawn({ charter: "queued", parentId: "root" });
+      const runsOf = (id: string) =>
+        provider.calls.filter((call) => call.cwd === `/tmp/${id}`).length;
+
+      mesh.sendMessage(executing, "start first", "root");
+      await tick();
+      mesh.sendMessage(queued, "wait in queue", "root");
+      await tick();
+      expect(mesh.queuedThreadIds()).toEqual(new Set([queued]));
+
+      graceful.request("dry-run shutdown");
+      await tick();
+      expect(mesh.queuedThreadIds().size).toBe(0);
+
+      releaseFirstRun();
+      await tick();
+      expect(runsOf(queued)).toBe(0);
+
+      graceful.cancel();
+      await tick();
+      expect(runsOf(queued)).toBe(1);
+    });
   });
 
   it("spawns a worker and records it, but does NOT wake it (spawn ≠ message)", async () => {

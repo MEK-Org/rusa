@@ -96,4 +96,26 @@ describe("MeshDrainer — self-excluding barrier (deadlock regression)", () => {
     drainer.cancel();
     expect(g.isShuttingDown()).toBe(false);
   });
+
+  it("invokes onDrainCheck after the macrotask to cancel runs that entered the queue in the gate-to-queue window", async () => {
+    const g = new GracefulShutdown();
+    const queued = new Set<string>();
+    const drainer = new MeshDrainer(
+      g,
+      () => new Set([ROOT]),
+      ROOT,
+      5,
+      () => {
+        queued.clear();
+      }
+    );
+    drainer.engage("shutdown");
+    // Simulate a run that passed beforeRun() just before engage() and lands in the queue one microtask later.
+    Promise.resolve().then(() => {
+      queued.add("late-queued");
+    });
+    const res = await drainer.waitForQuiescence(100);
+    expect(res.quiesced).toBe(true);
+    expect(queued.size).toBe(0);
+  });
 });
