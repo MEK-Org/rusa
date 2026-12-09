@@ -591,7 +591,7 @@ export interface ActorFactoryContext {
   /** Lease check run before each wake; returns false (and retires) when exhausted. */
   beforeRun: (context: { mode: ActorRunMode }) => boolean;
   /** Final admission after provider pacing selects a run, before it launches. */
-  admitRun?: (context: { responsive: boolean; mode: ActorRunMode }) => boolean;
+  admitRun?: (context: { responsive: boolean; mode: ActorRunMode; preflight?: boolean }) => boolean;
   /** Forward the actor-owned runtime state to the mesh-wide sequencer. */
   onRuntimeStateChanged: (state: ActorRuntimeState) => void;
   /**
@@ -1048,6 +1048,12 @@ export class ActorMesh {
    * sees a run admitted just before the hold without waiting a turn.
    */
   private readonly admittedRuns = new Set<string>();
+  /**
+   * Actors whose start was refused by `admitRun` because graceful shutdown was
+   * engaged in the gate-to-queue window (#1396). Replayed by
+   * {@link resumeCancelledRuns} if shutdown is cancelled (e.g. dry-run cancel).
+   */
+  private readonly shutdownRefusedRuns = new Set<string>();
   /**
    * Responsive starts that admission refused because every candidate read
    * exhausted (#1382), keyed by actor, holding the responsive inbox entries
@@ -6117,6 +6123,7 @@ export class ActorMesh {
     // release after shutdown wakes nothing.
     this.heldBackRuns.clear();
     this.admittedRuns.clear();
+    this.shutdownRefusedRuns.clear();
     this.exhaustedRefusals.clear();
     this.responsiveOffered.clear();
     this.runs.closeAll();
@@ -6323,14 +6330,23 @@ export class ActorMesh {
     return cancelled;
   }
 
-  /** Replay starts canceled by a halt or shutdown once neither blocks the actor. */
+  /** Replay starts canceled or refused by a halt or shutdown once neither blocks the actor. */
   resumeCancelledRuns(): string[] {
     if (this.isShuttingDown()) return [];
     const resumed: string[] = [];
     for (const [id, actor] of this.runs.liveEntries()) {
-      if (!this.allCandidatesHalted(this.launchModelConfig(id)) && actor.resumeCancelledRun?.()) {
+      if (this.allCandidatesHalted(this.launchModelConfig(id))) continue;
+      const replayedCancelled = actor.resumeCancelledRun?.() ?? false;
+      const replayedRefused = this.shutdownRefusedRuns.delete(id);
+      if (replayedCancelled) {
+        resumed.push(id);
+      } else if (replayedRefused && this.hasRunnableInbox(id)) {
+        actor.requestRun();
         resumed.push(id);
       }
+    }
+    for (const id of [...this.shutdownRefusedRuns]) {
+      if (!this.runs.liveActor(id)) this.shutdownRefusedRuns.delete(id);
     }
     return resumed;
   }
@@ -6506,15 +6522,18 @@ export class ActorMesh {
         if (!this.prepareRun(record.id)) return false;
         return this.hasRunnableInbox(record.id);
       },
-      admitRun: ({ responsive }) => {
-        if (this.isShuttingDown()) return false;
+      admitRun: ({ responsive, preflight }) => {
+        if (this.isShuttingDown()) {
+          this.shutdownRefusedRuns.add(record.id);
+          return false;
+        }
         if (this.runHolds.has(record.id)) {
           this.heldBackRuns.add(record.id);
           return false;
         }
         const admitted =
           this.hasRunnableInbox(record.id) && (responsive || !this.isVoiceSessionActive(record.id));
-        if (admitted) this.admittedRuns.add(record.id);
+        if (admitted && !preflight) this.admittedRuns.add(record.id);
         return admitted;
       },
       onRuntimeStateChanged: (state) => {
@@ -6523,7 +6542,10 @@ export class ActorMesh {
         this.admittedRuns.delete(record.id);
         this.actorRuntimeStateChanged(record.id, state);
       },
-      onQueuedRunCancelled: () => this.clearSelection(record.id),
+      onQueuedRunCancelled: () => {
+        this.admittedRuns.delete(record.id);
+        this.clearSelection(record.id);
+      },
     };
   }
 

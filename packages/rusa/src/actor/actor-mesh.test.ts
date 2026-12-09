@@ -1358,6 +1358,86 @@ describe("ActorMesh", () => {
       expect(h.runsOf(h.idle)).toBe(1);
       expect(h.exits).toEqual([]);
     });
+
+    it("preflight admitRun does not count a queued remote actor as running, while final admitRun does (#1396)", () => {
+      let capturedCtx: ActorFactoryContext | undefined;
+      const mesh = new ActorMesh({
+        actors: new InMemoryActorRepository(),
+        idgen: () => "remote-worker",
+        createActor: (ctx) => {
+          capturedCtx = ctx;
+          return {
+            id: ctx.record.id,
+            isRunning: false,
+            isQueued: true,
+            requestRun: () => {},
+            markUnkillable: () => {},
+            close: () => {},
+            preemptForResponsive: () => ({ preempted: false }),
+          };
+        },
+      });
+      const id = mesh.spawn({
+        charter: "remote worker",
+        parentId: "root",
+        modelConfig: { provider: "codex", model: "gpt-5.6-sol" },
+      });
+      mesh.sendMessage(id, "queued work", "root");
+      expect(capturedCtx).toBeDefined();
+
+      // Pre-queue host-authority preflight (ActorHandle before ctx.gate) must not mark as running.
+      expect(
+        capturedCtx?.admitRun?.({ responsive: false, mode: "ordinary", preflight: true })
+      ).toBe(true);
+      expect(mesh.runningThreadIds().has(id)).toBe(false);
+
+      // Final post-gate admission marks the actor as crossing into execution until state publishes.
+      expect(capturedCtx?.admitRun?.({ responsive: false, mode: "ordinary" })).toBe(true);
+      expect(mesh.runningThreadIds().has(id)).toBe(true);
+
+      capturedCtx?.onRuntimeStateChanged?.("idle");
+      expect(mesh.runningThreadIds().has(id)).toBe(false);
+    });
+
+    it("replays a run refused by admitRun during shutdown when shutdown is cancelled (#1396)", () => {
+      let capturedCtx: ActorFactoryContext | undefined;
+      let requestRunCalls = 0;
+      const shutdown = new GracefulShutdown();
+      const mesh = new ActorMesh({
+        actors: new InMemoryActorRepository(),
+        idgen: () => "late-worker",
+        isShuttingDown: () => shutdown.isShuttingDown(),
+        createActor: (ctx) => {
+          capturedCtx = ctx;
+          return {
+            id: ctx.record.id,
+            isRunning: false,
+            isQueued: false,
+            requestRun: () => {
+              requestRunCalls += 1;
+            },
+            markUnkillable: () => {},
+            close: () => {},
+            preemptForResponsive: () => ({ preempted: false }),
+          };
+        },
+      });
+      const id = mesh.spawn({
+        charter: "gate-to-queue worker",
+        parentId: "root",
+        modelConfig: { provider: "codex", model: "gpt-5.6-sol" },
+      });
+      mesh.sendMessage(id, "arrived before engage", "root");
+      const callsBeforeShutdown = requestRunCalls;
+
+      shutdown.request("maintenance");
+      expect(capturedCtx?.admitRun?.({ responsive: false, mode: "ordinary" })).toBe(false);
+      expect(mesh.resumeCancelledRuns()).toEqual([]);
+
+      shutdown.cancel();
+      expect(mesh.resumeCancelledRuns()).toEqual([id]);
+      expect(requestRunCalls).toBe(callsBeforeShutdown + 1);
+    });
   });
 
   it("spawns a worker and records it, but does NOT wake it (spawn ≠ message)", async () => {
