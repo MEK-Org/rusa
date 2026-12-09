@@ -48,8 +48,25 @@ const ROOT_AVATAR_CANDIDATES = [
   resolve(moduleDir, "../../assets/default-avatar.png"), // source: packages/rusa/assets
 ];
 
-/** Gemini image model — "nano banana" . Square via imageConfig.aspectRatio. */
-const GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image";
+/**
+ * Gemini image model: Nano Banana 3, served on both the `generateContent` and
+ * Interactions APIs. Square output via `imageConfig.aspectRatio`; its smallest
+ * size tier is `1K` (1024x1024), since the earlier model's 512 tier does not
+ * exist here.
+ */
+const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
+
+/** The parts of a `generateContent` response the avatar path reads. */
+interface GeminiImageResponse {
+  candidates?: {
+    content?: {
+      parts?: {
+        inlineData?: { data?: string };
+        fileData?: { mimeType?: string };
+      }[];
+    };
+  }[];
+}
 
 /** Locked prompt/style, settled with Operator over many iterations on ISSUE_NUM. */
 function buildPrompt(adjective: string, animal: string): string {
@@ -131,7 +148,8 @@ export interface AvatarGenDeps {
 }
 
 /**
- * Call the Gemini image API once and return the decoded PNG bytes. No retries —
+ * Call the Gemini image API once and return the decoded image bytes (PNG or
+ * JPEG; the content type is sniffed from the signature). No retries —
  * a failure throws and the fire-and-forget caller logs it and moves on.
  */
 async function callGeminiImage(apiKey: string, prompt: string, actorId: string): Promise<Buffer> {
@@ -145,11 +163,12 @@ async function callGeminiImage(apiKey: string, prompt: string, actorId: string):
         headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          // Native square 512x512 output (ISSUE_NUM, ISSUE_NUM): model renders 1:1 at 512 size.
+          // Native square output at the cheapest tier. The dashboard scales the
+          // circular avatar itself, so no server-side downscale is needed.
           generationConfig: {
             imageConfig: {
               aspectRatio: "1:1",
-              imageSize: "512",
+              imageSize: "1K",
             },
           },
         }),
@@ -157,13 +176,9 @@ async function callGeminiImage(apiKey: string, prompt: string, actorId: string):
       if (!res.ok) {
         throw new Error(`gemini image API request failed (status ${res.status})`);
       }
-      let json: {
-        candidates?: { content?: { parts?: { inlineData?: { data?: string } }[] } }[];
-      };
+      let json: GeminiImageResponse;
       try {
-        json = (await res.json()) as {
-          candidates?: { content?: { parts?: { inlineData?: { data?: string } }[] } }[];
-        };
+        json = (await res.json()) as GeminiImageResponse;
       } catch {
         throw new Error("gemini image API returned a non-JSON body");
       }
@@ -176,7 +191,15 @@ async function callGeminiImage(apiKey: string, prompt: string, actorId: string):
     const data = part.inlineData?.data;
     if (typeof data === "string" && data.length > 0) return Buffer.from(data, "base64");
   }
-  throw new Error("gemini image API returned no inlineData image part");
+  // A storage-URI reference is what Cloud Storage output delivery returns; an
+  // API key cannot fetch it, so say so rather than reporting a missing image.
+  const fileData = parts.find((part) => part.fileData)?.fileData;
+  if (fileData) {
+    throw new Error(
+      `gemini image API returned a fileData reference (${fileData.mimeType ?? "unknown type"}) instead of inline image bytes`
+    );
+  }
+  throw new Error("gemini image API returned no inline image part");
 }
 
 /**

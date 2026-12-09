@@ -31,6 +31,14 @@ const PNG_BYTES = Buffer.concat([
   Buffer.from("fake-png-payload"),
 ]);
 
+/** Stub one successful Gemini `generateContent` response body. */
+function mockGeminiResponse(body: unknown) {
+  return vi.spyOn(globalThis, "fetch").mockResolvedValue({
+    ok: true,
+    json: async () => body,
+  } as unknown as Response);
+}
+
 describe("splitHandle", () => {
   it("splits a simple adjective-animal handle", () => {
     expect(splitHandle("cloudy-porpoise")).toEqual({ adjective: "cloudy", animal: "porpoise" });
@@ -326,7 +334,7 @@ describe("with an isolated RUSA_HOME", () => {
     expect(events).toEqual([]);
   });
 
-  it("generateAvatarOnce fetches with imageSize: '512' and aspectRatio: '1:1'", async () => {
+  it("generateAvatarOnce requests Nano Banana 3 at its smallest square tier", async () => {
     const lines: string[] = [];
     configureGeminiUsage(
       createLogger({ format: "json", destination: { write: (line) => lines.push(line) } }),
@@ -356,12 +364,14 @@ describe("with an isolated RUSA_HOME", () => {
 
       expect(fetchMock).toHaveBeenCalled();
       const [url, init] = fetchMock.mock.calls[0];
-      expect(url).toContain("gemini-3.1-flash-image:generateContent");
+      expect(url).toBe(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent"
+      );
 
       const body = JSON.parse(init?.body as string);
       expect(body.generationConfig.imageConfig).toEqual({
         aspectRatio: "1:1",
-        imageSize: "512",
+        imageSize: "1K",
       });
 
       const cached = readAvatar(UUID);
@@ -370,12 +380,95 @@ describe("with an isolated RUSA_HOME", () => {
       expect(cached?.body.toString()).toBe("fake-png-bytes");
       expect(JSON.parse(lines[0] ?? "{}").usage).toMatchObject({
         purpose: "avatar_generation",
+        model: "gemini-nano-banana-3",
         actorId: UUID,
         runId: null,
       });
     } finally {
       fetchMock.mockRestore();
       configureGeminiUsage(nullLogger, "/synthetic/test");
+    }
+  });
+
+  it("caches a JPEG inlineData image and serves it as image/jpeg", async () => {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const fetchMock = mockGeminiResponse({
+      candidates: [
+        {
+          content: {
+            parts: [
+              { text: "Here is the headshot." },
+              { inlineData: { mimeType: "image/jpeg", data: jpeg.toString("base64") } },
+            ],
+          },
+        },
+      ],
+    });
+    try {
+      await generateAvatarForce(UUID, { apiKey: "key" });
+      const cached = readAvatar(UUID);
+      expect(cached?.contentType).toBe("image/jpeg");
+      expect(cached?.body.equals(jpeg)).toBe(true);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("rejects a response with no image part and keeps the existing cache", async () => {
+    mkdirSync(avatarsDir(), { recursive: true });
+    writeFileSync(avatarCachePath(UUID), Buffer.from("original"));
+    const fetchMock = mockGeminiResponse({
+      candidates: [{ content: { parts: [{ text: "I can't draw that." }] } }],
+    });
+    try {
+      await expect(generateAvatarForce(UUID, { apiKey: "key" })).rejects.toThrow(
+        "gemini image API returned no inline image part"
+      );
+      expect(readAvatar(UUID)?.body.toString()).toBe("original");
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("names a fileData-only response instead of treating it as a missing image", async () => {
+    const fetchMock = mockGeminiResponse({
+      candidates: [
+        {
+          content: {
+            parts: [
+              { fileData: { mimeType: "image/jpeg", fileUri: "gs://synthetic-bucket/out.jpeg" } },
+            ],
+          },
+        },
+      ],
+    });
+    try {
+      await expect(generateAvatarOnce(UUID, { apiKey: "key" })).rejects.toThrow(
+        "gemini image API returned a fileData reference (image/jpeg) instead of inline image bytes"
+      );
+      expect(existsSync(avatarCachePath(UUID))).toBe(false);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("settles a lazy attempt as failed with the HTTP status when the key lacks model access", async () => {
+    const coordinator = new AvatarGenerationCoordinator();
+    const events: AvatarGenerationEvent[] = [];
+    const logs: string[] = [];
+    coordinator.onStateChange((event) => events.push(event));
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: false,
+      status: 403,
+      json: async () => ({ error: { code: 403 } }),
+    } as unknown as Response);
+    try {
+      await coordinator.request(UUID, { apiKey: "key", log: (msg) => logs.push(msg) });
+      expect(events.at(-1)).toEqual({ actorId: UUID, state: "failed" });
+      expect(logs.join("\n")).toContain("status 403");
+      expect(existsSync(avatarCachePath(UUID))).toBe(false);
+    } finally {
+      fetchMock.mockRestore();
     }
   });
 
