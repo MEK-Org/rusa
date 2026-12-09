@@ -23,6 +23,14 @@ export interface InboxPayload {
    * `decodeInboxInterruption` (#829).
    */
   interruption?: "join";
+  /**
+   * Set on `human.voice` entries when the actor sends a spoken reply into the
+   * same voice session (#1400). Prevents a preempting memo's replacement run
+   * from re-answering an already-answered memo while keeping unfinished work
+   * visible until `mark_handled`.
+   */
+  answeredAt?: string;
+  answeredMessageId?: string;
   [key: string]: unknown;
 }
 
@@ -175,6 +183,19 @@ export interface InboxRepository {
    * receive each item separately rather than a guessed coalesced group.
    */
   listRecentHandledEntries(limit?: number): InboxEntry[];
+  /**
+   * Record that `actorId` sent a spoken reply into a voice session (#1400),
+   * stamping `payload.answeredAt` and `payload.answeredMessageId` on unhandled
+   * `human.voice` entries from `fromId` in `sessionId` delivered at or before
+   * `answeredAt` (without overwriting an earlier answer).
+   */
+  markVoiceSessionAnswered?(
+    actorId: string,
+    fromId: string,
+    sessionId: string,
+    answeredMessageId: string,
+    answeredAt?: Date
+  ): number;
 }
 
 export function validateInboxPayload(payload: unknown): asserts payload is InboxPayload {

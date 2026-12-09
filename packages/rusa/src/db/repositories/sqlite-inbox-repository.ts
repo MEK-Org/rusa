@@ -361,6 +361,57 @@ export class SqliteInboxRepository implements InboxRepository {
     return results;
   }
 
+  markVoiceSessionAnswered(
+    actorId: string,
+    fromId: string,
+    sessionId: string,
+    answeredMessageId: string,
+    answeredAt = this.now()
+  ): number {
+    if (!Number.isFinite(answeredAt.getTime())) throw new Error("invalid answeredAt");
+    const stamp = answeredAt.toISOString();
+    return this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT id, payload_json FROM actor_inbox_entries
+           WHERE actor_id = ?
+             AND handled_at IS NULL
+             AND delivered_at <= ?`
+        )
+        .all(actorId, stamp) as Array<{ id: string; payload_json: string }>;
+      const update = this.db.prepare(
+        `UPDATE actor_inbox_entries SET payload_json = ? WHERE actor_id = ? AND id = ?`
+      );
+      let updated = 0;
+      for (const row of rows) {
+        let parsed: Record<string, unknown>;
+        try {
+          const raw = JSON.parse(row.payload_json);
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+          parsed = raw as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (
+          parsed.type !== "human.voice" ||
+          parsed.fromId !== fromId ||
+          parsed.sessionId !== sessionId ||
+          typeof parsed.answeredAt === "string"
+        ) {
+          continue;
+        }
+        const nextPayload = JSON.stringify({
+          ...parsed,
+          answeredAt: stamp,
+          answeredMessageId,
+        });
+        update.run(nextPayload, actorId, row.id);
+        updated++;
+      }
+      return updated;
+    })();
+  }
+
   replaceEntries(
     actorId: string,
     entryIds: string[],

@@ -65,6 +65,13 @@ export function resolveInboxHint(entry: InboxEntry): string | undefined {
   // Voice needs its own contract before the general mesh-message branch:
   // speech is lossy and silence reads as a dropped conversation.
   if (payload.type === "human.voice") {
+    if (typeof payload.answeredAt === "string" && payload.answeredAt.length > 0) {
+      const replyRef =
+        typeof payload.answeredMessageId === "string" && payload.answeredMessageId.length > 0
+          ? ` (reply ${payload.answeredMessageId} at ${payload.answeredAt})`
+          : ` (at ${payload.answeredAt})`;
+      return `This voice memo already received a spoken reply in this session${replyRef}. Do not re-answer it; only finish any remaining work from it and mark it handled.`;
+    }
     return "This is a live voice memo. Acknowledge immediately with a short, ear-first message; keep progress updates short, assume speech is lossy, and reconfirm understanding more often than in text. Use send_message to this message's fromId with its sessionId.";
   }
 
