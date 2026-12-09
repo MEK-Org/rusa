@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 
 import '../api.dart';
 import '../breakpoints.dart';

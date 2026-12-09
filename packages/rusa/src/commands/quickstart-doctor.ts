@@ -60,7 +60,7 @@ interface CommandProbe {
   cwd?: string;
 }
 
-export const QUICKSTART_MIN_FLUTTER_VERSION = "3.24.0";
+export const QUICKSTART_MIN_FLUTTER_VERSION = "3.50.2";
 export const QUICKSTART_MIN_FREE_DISK_BYTES = 10 * 1024 * 1024 * 1024;
 export const QUICKSTART_PROVIDER_ENV_KEYS = [
   "ANTHROPIC_API_KEY",

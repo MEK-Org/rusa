@@ -7,7 +7,7 @@
 // (store.spawnRootChild → POST /api/mesh/actors). A non-empty mesh never sees
 // the modal, and closing or dismissing it never re-offers it in the same session.
 
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/dashboard_url.dart';
 import 'package:rusa_dashboard/store.dart';

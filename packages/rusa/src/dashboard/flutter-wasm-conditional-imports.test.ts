@@ -14,16 +14,18 @@ function dartFiles(dir: string): string[] {
   });
 }
 
-// The release dashboard ships a dart2wasm build (#1385). dart2wasm does not
-// define `dart.library.html`, so a conditional import keyed on it silently
-// selects the stub/io variant in the Wasm app: the browser loads
-// main.dart.wasm and then throws from the stub (`Unsupported operation:
-// platformInit`). `dart.library.js_interop` is defined by both web compilers
-// and by neither the VM nor native builds.
+// The release dashboard ships a dart2wasm build (#1385). dart2wasm defines
+// none of `dart.library.html`, `dart.library.js` or `dart.library.js_util`, so a
+// conditional import keyed on one of them silently selects the stub/io variant
+// in the Wasm app: the browser loads main.dart.wasm and then throws from the
+// stub (`Unsupported operation: platformInit`). `dart.library.js_interop` is
+// defined by both web compilers and by neither the VM nor native builds.
 describe("dashboard conditional imports", () => {
   it("select web implementations with dart.library.js_interop, which dart2wasm defines", () => {
     const offenders = dartFiles(dashboardLib)
-      .filter((path) => /\bif\s*\(\s*dart\.library\.html\s*\)/.test(readFileSync(path, "utf8")))
+      .filter((path) =>
+        /\bif\s*\(\s*dart\.library\.(?:html|js|js_util)\s*\)/.test(readFileSync(path, "utf8"))
+      )
       .map((path) => relative(dashboardLib, path));
     expect(offenders).toEqual([]);
   });

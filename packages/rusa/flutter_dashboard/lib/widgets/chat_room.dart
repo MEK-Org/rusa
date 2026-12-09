@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:rxdart/rxdart.dart';
 
 import '../chat_room_controller.dart';

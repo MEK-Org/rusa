@@ -10,7 +10,7 @@
 // Run: flutter test test/notification_icon_1252_screenshot_test.dart
 import 'dart:io';
 
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 

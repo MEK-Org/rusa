@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show PathMetric;
 
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 
 import '../models.dart';
 import '../theme.dart';

@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:intl/intl.dart';
 
 import '../api.dart';

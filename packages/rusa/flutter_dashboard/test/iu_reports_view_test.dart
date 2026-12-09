@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/api.dart';
 import 'package:rusa_dashboard/iu/iu_reports_view.dart';

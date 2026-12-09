@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:goals_core/model.dart' show Goal, GoalPath, getStatusPredicate;
 import 'package:goals_core/sync.dart' show GoalStatus, SyncClient;
 import 'package:goals_ui_core/core.dart'

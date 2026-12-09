@@ -1,7 +1,7 @@
 // Reassigning with a message (#941): the dialog field and the history entry
 // that carries the message back to whoever reads it. The request body is
 // covered with the other write methods in obligation_write_test.dart.
-import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+import 'package:rusa_dashboard/flutter_material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rusa_dashboard/models.dart';
 import 'package:rusa_dashboard/store.dart';
