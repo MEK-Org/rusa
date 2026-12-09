@@ -939,6 +939,19 @@ export class Actor {
     // and a build-throw must be caught + synthesized + forwarded exactly like a
     // provider throw — not escape after `executing=true` with the parent never
     // told the worker died.
+    const resolvablePool = (): RawProviderModelConfig[] => {
+      if (this.opts.modelConfig.length <= 1) return this.opts.modelConfig;
+      const valid = this.opts.modelConfig.filter((entry) => {
+        try {
+          this.opts.resolveProvider(entry);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      return valid.length > 0 ? valid : this.opts.modelConfig;
+    };
+
     let result: RunResult;
     try {
       if (this.opts.gate) {
@@ -950,7 +963,7 @@ export class Actor {
         // rejection) and re-gating re-selects the correct lane instead of
         // losing the run.
         for (;;) {
-          const gated = this.opts.gate(invoke, this.opts.modelConfig, responsive);
+          const gated = this.opts.gate(invoke, resolvablePool(), responsive);
           const gatedStart: RunStartHandle<RunResult> =
             gated instanceof Promise
               ? { result: gated, started: false, promote: () => {}, cancel: () => false }
@@ -1004,7 +1017,7 @@ export class Actor {
           }
         }
       } else {
-        result = await invoke(this.opts.modelConfig[0]);
+        result = await invoke(resolvablePool()[0]);
       }
     } catch (err) {
       if (err instanceof RunStartCancelledError) {

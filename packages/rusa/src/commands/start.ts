@@ -3303,15 +3303,19 @@ async function composeStart(
       });
     },
     validateActiveModelPool: (_record, pool) => {
-      try {
-        for (const candidate of pool) {
+      if (pool.length === 0) return undefined;
+      const errors: string[] = [];
+      let resolvableCount = 0;
+      for (const candidate of pool) {
+        try {
           resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
+          resolvableCount++;
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : String(err));
         }
-        return undefined;
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        return `declared modelConfig [${describeModelConfigPool(pool)}] could not be resolved: ${reason}`;
       }
+      if (resolvableCount > 0) return undefined;
+      return `declared modelConfig [${describeModelConfigPool(pool)}] could not be resolved: ${errors.join("; ")}`;
     },
     validateContext: (record, context) => {
       assertSpawnContextSupported({ context });
@@ -3657,22 +3661,27 @@ async function composeStart(
       const modelConfigPool: readonly RawProviderModelConfig[] =
         rec.modelConfig ??
         (rootBootModelConfig ? [rootBootModelConfig.modelConfig[0] as ProviderModelConfig] : []);
-      let poolResolutionError: string | undefined;
-      try {
-        for (const candidate of modelConfigPool) {
+      const failedPoolEntries: Array<{ entry: RawProviderModelConfig; reason: string }> = [];
+      let resolvablePoolCount = 0;
+      for (const candidate of modelConfigPool) {
+        try {
           resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
+          resolvablePoolCount++;
+        } catch (err) {
+          failedPoolEntries.push({
+            entry: candidate,
+            reason: err instanceof Error ? err.message : String(err),
+          });
         }
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        poolResolutionError = `declared modelConfig [${describeModelConfigPool(modelConfigPool)}] could not be resolved: ${reason}`;
       }
-      if (poolResolutionError !== undefined) {
+      if (modelConfigPool.length > 0 && resolvablePoolCount === 0) {
+        const reasons = failedPoolEntries.map((f) => f.reason).join("; ");
+        const poolResolutionError = `declared modelConfig [${describeModelConfigPool(modelConfigPool)}] could not be resolved: ${reasons}`;
         if (ctx.rehydrating) {
-          // Rehydrating an existing active actor against a catalog that rejects
-          // one of its pins must not retire it (#1394). Leave it active so
-          // scheduled messages survive the boot, report the failure to its
-          // parent, and reuse the #626 pre-run gate to refuse runs until the
-          // pool resolves again.
+          // Rehydrating an existing active actor when no pool entry resolves
+          // must not retire it (#1394). Leave it active so scheduled messages
+          // survive the boot, report the failure to its parent, and reuse the
+          // #626 pre-run gate to refuse runs until an entry resolves again.
           const errorMsg = `worker ${id} rehydration deferred: ${poolResolutionError}`;
           console.error(`[mesh] ${errorMsg}`);
           mesh.reportModelClassFailure(id, poolResolutionError);
@@ -3695,6 +3704,18 @@ async function composeStart(
           routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
           throw new Error(errorMsg);
         }
+      } else if (failedPoolEntries.length > 0) {
+        // Partial failure: at least one pool entry resolves, so both spawn and
+        // rehydration succeed (#1394). Keep the stored pool intact so skipped
+        // entries recover on catalog refresh without a restart, and send a
+        // non-fatal warning to the parent.
+        const skippedDesc = failedPoolEntries
+          .map((f) => `${describeModelConfigPool([f.entry])} (${f.reason})`)
+          .join("; ");
+        const phase = ctx.rehydrating ? "rehydration" : "spawn";
+        const warningMsg = `worker ${id} ${phase} warning: skipped unresolvable modelConfig entries [${skippedDesc}]; continuing with remaining resolvable pool entries`;
+        console.warn(`[mesh] ${warningMsg}`);
+        routeSpawnFailure(failureSink, id, rec.parentId, warningMsg);
       }
 
       try {
