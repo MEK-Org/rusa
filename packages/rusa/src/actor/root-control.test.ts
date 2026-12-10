@@ -181,7 +181,7 @@ describe("RootControlService", () => {
 
   it("delegates provider validation to mesh.spawn instead of a separate allowlist (#1394)", () => {
     const { mesh, service } = setup();
-    mesh.spawn.mockImplementationOnce(() => {
+    vi.mocked(mesh.spawn).mockImplementationOnce(() => {
       throw new Error('provider "missing" is not configured under "providers" in config.yaml');
     });
     expect(() =>
@@ -306,7 +306,7 @@ describe("RootControlService", () => {
     const { mesh, service } = setup({
       resolveModelConfig: () => [{ provider: "missing", model: "some-model" }],
     });
-    mesh.spawn.mockImplementationOnce(() => {
+    vi.mocked(mesh.spawn).mockImplementationOnce(() => {
       throw new Error('provider "missing" is not configured under "providers" in config.yaml');
     });
 
