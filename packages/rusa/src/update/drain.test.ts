@@ -96,4 +96,20 @@ describe("MeshDrainer — self-excluding barrier (deadlock regression)", () => {
     drainer.cancel();
     expect(g.isShuttingDown()).toBe(false);
   });
+
+  it("invokes onEngage after setting gracefulShutdown", () => {
+    const g = new GracefulShutdown();
+    const seenShuttingDown: boolean[] = [];
+    const drainer = new MeshDrainer(
+      g,
+      () => new Set([ROOT]),
+      ROOT,
+      5,
+      () => {
+        seenShuttingDown.push(g.isShuttingDown());
+      }
+    );
+    drainer.engage("shutdown");
+    expect(seenShuttingDown).toEqual([true]);
+  });
 });

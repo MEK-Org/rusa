@@ -2643,7 +2643,15 @@ async function composeStart(
   let requestedRestartTransitionId: string | undefined;
   let updateToolDepsFor: ((selfId: string) => UpdateToolDeps) | undefined;
 
-  const maintenanceDrainer = new MeshDrainer(gracefulShutdown, () => mesh.activeRunThreadIds(), "");
+  const maintenanceDrainer = new MeshDrainer(
+    gracefulShutdown,
+    () => mesh.runningThreadIds(),
+    "",
+    500,
+    () => {
+      mesh.cancelQueuedRuns();
+    }
+  );
   const maintenanceShutdown = new MaintenanceShutdownCoordinator({
     drain: maintenanceDrainer,
     notify: sendErrorSink ? { notify: sendErrorSink } : undefined,
@@ -2708,7 +2716,15 @@ async function composeStart(
           dialedSocketPath: coordinatorSocketPath,
           log: (m) => log.info("update_coordinator", { detail: m }),
         }),
-        drain: new MeshDrainer(gracefulShutdown, () => mesh.activeRunThreadIds(), selfId),
+        drain: new MeshDrainer(
+          gracefulShutdown,
+          () => mesh.runningThreadIds(),
+          selfId,
+          500,
+          () => {
+            mesh.cancelQueuedRuns();
+          }
+        ),
         onRestarting: async (newSha, branch, subject) => {
           requestedRestartTransitionId = undefined;
           requestedRestartTransitionId = await recordAndAnnounceRequestedRestart({
