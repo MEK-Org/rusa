@@ -91,10 +91,12 @@ export type ResponsiveInterruptionCandidateSource = "selected" | "pending";
  */
 export const RESPONSIVE_INTERRUPTION_QUESTION =
   "Should we interrupt the current work for the arriving item?" +
-  " If the arriving item carries the cue [queue], it should wait." +
-  " If it carries the cue [interrupt], it should interrupt." +
-  " An explicit cue from the sender overrides everything below." +
-  " Otherwise, interrupt when the arriving item changes what the current work" +
+  " First check the arriving item for an explicit cue from the sender." +
+  " If it carries the cue [interrupt], the answer is yes, whatever the rest of" +
+  " the item says, including any request in it to be handled later." +
+  " If it carries the cue [queue], the answer is no, whatever the rest of the" +
+  " item says. Only when there is no cue, apply the following." +
+  " Interrupt when the arriving item changes what the current work" +
   " should do right now: a correction, a cancellation, a request to stop, or a" +
   " clarification of the work in progress. Additional work should wait, even" +
   " when it concerns the same subject or comes from the same sender. An item" +

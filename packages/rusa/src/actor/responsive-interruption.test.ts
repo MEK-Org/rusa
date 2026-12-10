@@ -477,13 +477,17 @@ describe("RESPONSIVE_INTERRUPTION_QUESTION", () => {
 
   it("carries the explicit [queue] and [interrupt] cue rules", () => {
     expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
-      "If the arriving item carries the cue [queue], it should wait"
+      "First check the arriving item for an explicit cue from the sender."
     );
     expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
-      "If it carries the cue [interrupt], it should interrupt"
+      "If it carries the cue [interrupt], the answer is yes, whatever the rest of" +
+        " the item says, including any request in it to be handled later."
     );
     expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
-      "An explicit cue from the sender overrides everything below"
+      "If it carries the cue [queue], the answer is no, whatever the rest of the item says."
+    );
+    expect(RESPONSIVE_INTERRUPTION_QUESTION).toContain(
+      "Only when there is no cue, apply the following."
     );
   });
 });
