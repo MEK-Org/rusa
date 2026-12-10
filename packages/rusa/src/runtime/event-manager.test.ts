@@ -101,6 +101,10 @@ class FakeInboxStore implements InboxRepository {
     return [];
   }
 
+  markVoiceSessionAnswered(): number {
+    return 0;
+  }
+
   listRecentHandledEntries(limit = 50): InboxEntry[] {
     return this.entries
       .filter((entry) => entry.handledAt !== null)

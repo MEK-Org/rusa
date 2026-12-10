@@ -4582,18 +4582,21 @@ export class ActorMesh {
     if (humanRecipient) {
       if (humanRecipient.disabledAt) throw new Error("Message recipient is disabled");
       if (deliverAt) throw new Error("Scheduled delivery requires an agent recipient");
-      if (
-        !this.recordMessageEmitted({
-          fromId,
-          toId,
-          body,
-          sessionId,
-          responsive,
-          responsiveReason,
-          isDrop: false,
-        })
-      ) {
+      const messageId = this.recordMessageEmitted({
+        fromId,
+        toId,
+        body,
+        sessionId,
+        responsive,
+        responsiveReason,
+        isDrop: false,
+      });
+      if (!messageId) {
         throw new Error("User message delivery requires durable chat storage");
+      }
+      // The replying actor is `fromId`; the human it answers is `toId` (#1400).
+      if (sessionId && this.inboxStore) {
+        this.inboxStore.markVoiceSessionAnswered(fromId, toId, sessionId, messageId);
       }
       return { delivered: true };
     }
