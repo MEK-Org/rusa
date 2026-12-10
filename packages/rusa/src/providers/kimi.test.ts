@@ -873,3 +873,142 @@ describe("KimiProvider live-output normalization (issue #210)", () => {
     expect(result.sessionId).toBe("session_6c2ad3ad-abcd-1234-ef56-000000000099");
   });
 });
+
+describe("KimiProvider failure error pass-through (issue #1405)", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const line = (o: unknown) => `${JSON.stringify(o)}\n`;
+
+  it("carries the stream error name, message and status code after assistant text on non-zero exit", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+    const stdout =
+      line({ role: "assistant", content: "Checking the repository state." }) +
+      line({
+        role: "meta",
+        type: "turn.step.retrying",
+        failed_attempt: 1,
+        next_attempt: 2,
+        max_attempts: 3,
+        delay_ms: 1000,
+        error_name: "quota_exhausted",
+        error_message: "Weekly quota exhausted",
+        status_code: 429,
+      });
+    vi.mocked(spawn).mockReturnValue(
+      makeMockChild({
+        stdout,
+        stderr: "Prompt turn ended with reason: failed\n",
+        exitCode: 1,
+      }) as unknown as ChildProcessWithoutNullStreams
+    );
+
+    const result = await provider.run({ prompt: "test", cwd: "/tmp" });
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("Checking the repository state.");
+    const diagnostic = failureDiagnostic(result);
+    expect(diagnostic).toContain("quota_exhausted");
+    expect(diagnostic).toContain("429");
+    expect(diagnostic).toContain("Weekly quota exhausted");
+  });
+
+  it("carries the stream error name and status code when there is no assistant text", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+    const stdout = line({
+      role: "meta",
+      type: "turn.step.retrying",
+      failed_attempt: 1,
+      next_attempt: 2,
+      max_attempts: 3,
+      delay_ms: 1000,
+      error_name: "quota_exhausted",
+      error_message: "5-hour window exhausted",
+      status_code: 429,
+    });
+    vi.mocked(spawn).mockReturnValue(
+      makeMockChild({
+        stdout,
+        stderr: "Prompt turn ended with reason: failed\n",
+        exitCode: 1,
+      }) as unknown as ChildProcessWithoutNullStreams
+    );
+
+    const result = await provider.run({ prompt: "test", cwd: "/tmp" });
+    expect(result.success).toBe(false);
+    const diagnostic = failureDiagnostic(result);
+    expect(diagnostic).toContain("quota_exhausted");
+    expect(diagnostic).toContain("429");
+  });
+
+  it("falls back to the failed run's kimi-code.log lines when stdout carries no error", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    const kimiHome = mkdtempSync(join(tmpdir(), "kimi-log-1405-"));
+    const prevKimiHome = process.env.KIMI_CODE_HOME;
+    try {
+      const logDir = join(kimiHome, "logs");
+      mkdirSync(logDir, { recursive: true });
+      const oldTs = new Date(Date.now() - 60_000).toISOString();
+      const currentTs = new Date(Date.now() + 5_000).toISOString();
+      writeFileSync(
+        join(logDir, "kimi-code.log"),
+        `${[
+          `${oldTs} WARN  llm request failed errorName=stale_old_error statusCode=500`,
+          `${currentTs} WARN  llm request failed errorName=quota_exhausted statusCode=429 message="weekly limit reached"`,
+        ].join("\n")}\n`
+      );
+      process.env.KIMI_CODE_HOME = kimiHome;
+
+      const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+      const stdout = line({ role: "assistant", content: "Working on tests." });
+      vi.mocked(spawn).mockReturnValue(
+        makeMockChild({
+          stdout,
+          stderr: "Prompt turn ended with reason: failed\n",
+          exitCode: 1,
+        }) as unknown as ChildProcessWithoutNullStreams
+      );
+
+      const result = await provider.run({ prompt: "test", cwd: "/tmp" });
+      expect(result.success).toBe(false);
+      expect(result.output).toContain("Working on tests.");
+      const diagnostic = failureDiagnostic(result);
+      expect(diagnostic).toContain("quota_exhausted");
+      expect(diagnostic).toContain("429");
+      expect(diagnostic).not.toContain("stale_old_error");
+    } finally {
+      if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
+      else process.env.KIMI_CODE_HOME = prevKimiHome;
+      rmSync(kimiHome, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a successful run's output unchanged even after a retried error", async () => {
+    const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+    const stdout =
+      line({
+        role: "meta",
+        type: "turn.step.retrying",
+        failed_attempt: 1,
+        next_attempt: 2,
+        max_attempts: 3,
+        delay_ms: 1000,
+        error_name: "RateLimitError",
+        error_message: "slow down",
+        status_code: 429,
+      }) + line({ role: "assistant", content: "Recovered cleanly." });
+    vi.mocked(spawn).mockReturnValue(
+      makeMockChild({ stdout, exitCode: 0 }) as unknown as ChildProcessWithoutNullStreams
+    );
+
+    const result = await provider.run({ prompt: "test", cwd: "/tmp" });
+    expect(result.success).toBe(true);
+    expect(result.output).toBe("Recovered cleanly.");
+  });
+});

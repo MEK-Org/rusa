@@ -1,6 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ProviderConfig } from "../config/types.js";
@@ -63,15 +72,18 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 interface ParsedStreamJson {
   responseText: string;
   sessionId: string | undefined;
+  errorLine: string | undefined;
 }
 
 /**
  * Parse kimi stream-json output (newline-delimited JSON objects).
- * Returns the last assistant content and session id from the meta line.
+ * Returns the last assistant content, session id from the meta line, and the
+ * last request/protocol error line (if any) as plain text.
  */
 function parseStreamJson(raw: string): ParsedStreamJson {
   let responseText = "";
   let sessionId: string | undefined;
+  let errorLine: string | undefined;
 
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
@@ -93,10 +105,90 @@ function parseStreamJson(raw: string): ParsedStreamJson {
       typeof record.session_id === "string"
     ) {
       sessionId = record.session_id as string;
+    } else if (record.role === "meta" && record.type === "turn.step.retrying") {
+      const parts: string[] = [];
+      if (typeof record.error_name === "string" && record.error_name) parts.push(record.error_name);
+      if (typeof record.status_code === "number") parts.push(`status=${record.status_code}`);
+      if (typeof record.error_message === "string" && record.error_message) {
+        parts.push(record.error_message);
+      }
+      if (parts.length > 0) errorLine = parts.join(" ");
+    } else if (record.type === "error") {
+      const parts: string[] = [];
+      if (typeof record.code === "string" && record.code) parts.push(record.code);
+      if (typeof record.message === "string" && record.message) parts.push(record.message);
+      if (parts.length > 0) errorLine = parts.join(": ");
     }
   }
 
-  return { responseText, sessionId };
+  return { responseText, sessionId, errorLine };
+}
+
+function collectKimiLogFiles(dir: string, sessionId: string | undefined, out: string[]): void {
+  if (!existsSync(dir)) return;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        collectKimiLogFiles(full, sessionId, out);
+      } else if (
+        entry.isFile() &&
+        entry.name === "kimi-code.log" &&
+        (!sessionId || full.includes(sessionId))
+      ) {
+        out.push(full);
+      }
+    }
+  } catch {
+    return;
+  }
+}
+
+/**
+ * Fallback for failed Kimi runs where stream-json stdout carried no error line
+ * (e.g. non-retryable request failures that Kimi logs via `logRequestFailure`
+ * without dispatching `turn.step.retrying`). Reads only lines timestamped at or
+ * after `runStartedAt` and returns the last `llm request failed` line verbatim.
+ */
+function readKimiFailureLogLine(
+  storeRoot: string,
+  sessionId: string | undefined,
+  runStartedAt: string
+): string | undefined {
+  const startMs = Date.parse(runStartedAt);
+  if (!Number.isFinite(startMs)) return undefined;
+
+  const candidates: string[] = [];
+  collectKimiLogFiles(join(storeRoot, "sessions"), sessionId, candidates);
+  if (candidates.length === 0 && sessionId) {
+    collectKimiLogFiles(join(storeRoot, "sessions"), undefined, candidates);
+  }
+  const globalLog = join(storeRoot, "logs", "kimi-code.log");
+  if (existsSync(globalLog)) candidates.push(globalLog);
+
+  let latestTs = -1;
+  let latestLine: string | undefined;
+  for (const logPath of candidates) {
+    let text: string;
+    try {
+      text = readFileSync(logPath, "utf8");
+    } catch {
+      continue;
+    }
+    for (const rawLine of text.split("\n")) {
+      const line = rawLine.trim();
+      if (!line || !line.includes("llm request failed")) continue;
+      const spaceIdx = line.indexOf(" ");
+      if (spaceIdx <= 0) continue;
+      const lineMs = Date.parse(line.slice(0, spaceIdx));
+      if (!Number.isFinite(lineMs) || lineMs < startMs) continue;
+      if (lineMs >= latestTs) {
+        latestTs = lineMs;
+        latestLine = line;
+      }
+    }
+  }
+  return latestLine;
 }
 
 /** Build the Kimi mcp.json shape for HTTP MCP servers. */
@@ -379,12 +471,25 @@ export class KimiProvider implements CodingProvider {
             sessionId: parseStreamJson(sigtermResult.output).sessionId,
           }),
         buildExitResult: (rawOutput, exitCode) => {
-          const { responseText, sessionId } = parseStreamJson(rawOutput);
+          const { responseText, sessionId, errorLine } = parseStreamJson(rawOutput);
+          const baseOutput = responseText || rawOutput;
+          let output = baseOutput;
+          if (exitCode !== 0) {
+            const storeRoot = opts.sandbox
+              ? kimiSessionStoreDir(opts.sandbox.worktreePath)
+              : process.env.KIMI_CODE_HOME || join(homedir(), ".kimi-code");
+            const terminalError =
+              errorLine ??
+              readKimiFailureLogLine(storeRoot, sessionId ?? opts.session?.id, runStartedAt);
+            if (terminalError) {
+              output = baseOutput
+                ? `${baseOutput}\n\n[terminal error: ${terminalError}]`
+                : `[terminal error: ${terminalError}]`;
+            }
+          }
           return withTokenUsage({
             success: exitCode === 0,
-            // Use parsed response text when available (structured output),
-            // fall back to raw output (e.g. non-zero exit with error messages on stderr)
-            output: responseText || rawOutput,
+            output,
             exitCode,
             sessionId,
           });
