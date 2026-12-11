@@ -1316,6 +1316,7 @@ export class ActorHandle implements MeshActor {
                   !(await (ctx.admitRun?.({
                     responsive: admission.responsive,
                     mode: request.mode,
+                    preflight: true,
                   }) ?? true))
                 ) {
                   this.send({ type: "reply", requestId, value: { deferred: true } });

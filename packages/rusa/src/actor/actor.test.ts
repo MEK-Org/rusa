@@ -1143,6 +1143,48 @@ describe("Actor", () => {
     expect(diagnostics).toEqual([]);
   });
 
+  it("keeps an unresolvable entry out of a recovery actor's primary selection (#1394)", async () => {
+    const good = new FakeProvider(
+      () => ({ success: true, output: "ok", exitCode: 0 }),
+      "claude",
+      "claude-opus-5-5",
+      "high"
+    );
+    const gatedCandidates: RawProviderModelConfig[][] = [];
+    const actor = makeActor(
+      {
+        modelConfig: [
+          { provider: "codex", model: "gpt-6.1-terra", effort: "xhigh" },
+          { provider: "claude", model: "claude-opus-5-5", effort: "high" },
+        ],
+        resolveProvider: (entry) => {
+          if (entry.provider === "codex") throw new Error('rejected "gpt-6.1-terra"');
+          return good;
+        },
+        validatePoolEntry: (entry) => {
+          if (entry.provider === "codex") throw new Error('rejected "gpt-6.1-terra"');
+        },
+        recoverFailedRuns: true,
+        gate: (fn, candidates) => {
+          gatedCandidates.push([...candidates]);
+          return fn(candidates[0]);
+        },
+      },
+      good
+    );
+
+    actor.requestRun();
+    await vi.advanceTimersByTimeAsync(10);
+
+    // The gate never sees the unresolvable entry, so no failed primary
+    // attempt and no recovery preamble on the good entry's prompt.
+    expect(gatedCandidates).toEqual([
+      [{ provider: "claude", model: "claude-opus-5-5", effort: "high" }],
+    ]);
+    expect(good.calls).toHaveLength(1);
+    expect(good.calls[0]?.prompt).toBe("PROMPT: inbox work");
+  });
+
   it("recovers a failure that names no quota through the remaining pool, without guessing its cause (#1150)", async () => {
     const primary = new FakeProvider(
       () => ({ success: false, output: "ordinary failure", exitCode: 1 }),

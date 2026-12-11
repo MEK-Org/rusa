@@ -62,11 +62,13 @@ export class MeshDrainer implements DrainSeam {
     private readonly graceful: GracefulShutdown,
     private readonly runningThreadIds: () => Set<string>,
     private readonly selfId: string,
-    private readonly intervalMs = 500
+    private readonly intervalMs = 500,
+    private readonly onEngage?: () => void
   ) {}
 
   engage(reason: string): void {
     this.graceful.request(reason);
+    this.onEngage?.();
   }
 
   cancel(): void {

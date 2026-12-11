@@ -57,6 +57,16 @@ export interface RootControlMesh {
     title?: string;
     unsandboxed?: boolean;
   }): string;
+  spawnWithWarnings?(request: {
+    executionTarget?: string;
+    charter: string;
+    parentId: string | null;
+    modelConfig: ModelConfigInput;
+    context?: ContextConfig;
+    conversationId?: string;
+    title?: string;
+    unsandboxed?: boolean;
+  }): { id: string; warnings: string[] };
   sendMessage(
     toId: string,
     body: string,
@@ -130,6 +140,13 @@ export class RootControlService {
   }
 
   spawnChild(request: RootChildRequest, principal: RootControlPrincipal): string {
+    return this.spawnChildWithWarnings(request, principal).id;
+  }
+
+  spawnChildWithWarnings(
+    request: RootChildRequest,
+    principal: RootControlPrincipal
+  ): { id: string; warnings: string[] } {
     const rootId = this.rootId;
     if (rootId === undefined && principal === "root-llm") {
       throw new Error("only an authenticated operator may create a top-level actor");
@@ -141,31 +158,25 @@ export class RootControlService {
         "unsandboxed is only available when creating the first actor on an empty mesh"
       );
     }
-    // Resolve named model classes first: the provider allowlist below, the
-    // audit record, and the mesh all have to see the same concrete pool.
+    // Resolve named model classes first so the audit record and the mesh see
+    // the same concrete pool. Provider/model validation (including unconfigured
+    // providers and partial-bad pools, #1394) lives in mesh.spawn's single
+    // validateSpawn boundary.
     const requested = this.options.resolveModelConfig
       ? this.options.resolveModelConfig(request.modelConfig)
       : assertConcreteModelConfig(request.modelConfig);
     const rawPool = Array.isArray(requested) ? requested : [requested];
     if (rawPool.length === 0) throw new Error("modelConfig is required");
-    if (this.providers.length > 0) {
-      for (const { provider } of rawPool) {
-        if (!this.providers.includes(provider)) {
-          throw new Error(`unknown provider: ${provider}`);
-        }
-      }
-    }
     // The real config-aware validation (including the required-model check,
-    // #169) happens inside mesh.spawn; this local pool is only for the
-    // provider-allowlist check above and the event-log record below, so it
-    // must not silently accept a missing model either.
+    // #169) happens inside mesh.spawn; this local pool is for the event-log
+    // record below, so it must not silently accept a missing model either.
     const pool: readonly ProviderModelConfig[] = rawPool.map((entry) => {
       const model = entry.model?.trim();
       if (!model)
         throw new Error(`modelConfig entry for provider "${entry.provider}" is missing a model`);
       return { provider: entry.provider, model, effort: entry.effort };
     });
-    const id = this.options.mesh.spawn({
+    const spawnReq = {
       // Every *defined* target is forwarded, blank included: mesh.spawn is the
       // fail-closed gate, and a target erased here would reach it as an
       // omission, i.e. as "run locally".
@@ -175,15 +186,17 @@ export class RootControlService {
       ...(request.unsandboxed === true ? { unsandboxed: true } : {}),
       charter,
       parentId: rootId ?? null,
-      // Keep the original declaration for mesh.spawn. Root control uses the
-      // resolved snapshot above only for its provider allowlist; mesh is the
-      // authoritative resolution/validation boundary and derives provenance
-      // from this original class reference rather than a caller-settable field.
+      // Keep the original declaration for mesh.spawn; mesh is the authoritative
+      // resolution/validation boundary and derives provenance from this
+      // original class reference rather than a caller-settable field.
       modelConfig: request.modelConfig,
       context: normalizeContext(request.context),
       conversationId: optionalTrimmed(request.conversationId),
       title: optionalTrimmed(request.title),
-    });
+    };
+    const { id, warnings } = this.options.mesh.spawnWithWarnings
+      ? this.options.mesh.spawnWithWarnings(spawnReq)
+      : { id: this.options.mesh.spawn(spawnReq), warnings: [] };
     this.record(
       principal,
       "spawn_child",
@@ -195,7 +208,7 @@ export class RootControlService {
       },
       rootId ?? id
     );
-    return id;
+    return { id, warnings };
   }
 
   sendMessage(

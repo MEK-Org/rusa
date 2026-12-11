@@ -1,3 +1,13 @@
+/**
+ * The durable payload type a voice memo is delivered under, written by the
+ * human-message producer and read back by run dispatch, the voice hint and
+ * answered-state stamping (#1400). Voice keeps its quick-start and
+ * coalesce-kill timing, and the fact that the pending work is voice is itself
+ * durable, so dispatch reads it from the entry rather than receiving it as an
+ * argument.
+ */
+export const VOICE_INBOX_PAYLOAD_TYPE = "human.voice";
+
 export interface InboxPayload {
   type: string;
   /** Durable scheduling priority; absent means normal/background work. */
@@ -23,6 +33,14 @@ export interface InboxPayload {
    * `decodeInboxInterruption` (#829).
    */
   interruption?: "join";
+  /**
+   * Set on `human.voice` entries when the actor sends a reply into the
+   * same voice session (#1400). Prevents a preempting memo's replacement run
+   * from re-answering an already-answered memo while keeping unfinished work
+   * visible until `mark_handled`.
+   */
+  answeredAt?: string;
+  answeredMessageId?: string;
   [key: string]: unknown;
 }
 
@@ -175,6 +193,19 @@ export interface InboxRepository {
    * receive each item separately rather than a guessed coalesced group.
    */
   listRecentHandledEntries(limit?: number): InboxEntry[];
+  /**
+   * Record that `actorId` sent a reply into a voice session (#1400),
+   * stamping `payload.answeredAt` and `payload.answeredMessageId` on unhandled,
+   * already-seen `human.voice` entries from `humanId` in `sessionId`, without
+   * overwriting an earlier answer. Returns the number of entries stamped.
+   */
+  markVoiceSessionAnswered(
+    actorId: string,
+    humanId: string,
+    sessionId: string,
+    answeredMessageId: string,
+    answeredAt?: Date
+  ): number;
 }
 
 export function validateInboxPayload(payload: unknown): asserts payload is InboxPayload {
@@ -253,5 +284,14 @@ export class EmptyInboxRepository implements InboxRepository {
   }
   listRecentHandledEntries(_limit = 50): InboxEntry[] {
     return [];
+  }
+  markVoiceSessionAnswered(
+    _actorId: string,
+    _humanId: string,
+    _sessionId: string,
+    _answeredMessageId: string,
+    _answeredAt?: Date
+  ): number {
+    return 0;
   }
 }

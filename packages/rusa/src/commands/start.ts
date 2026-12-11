@@ -76,7 +76,6 @@ import {
   type FailureSinkDeps,
   formatProviderLabel,
   routeRunFailure,
-  routeSpawnFailure,
 } from "../actor/failure-sink.js";
 import { GracefulShutdown } from "../actor/graceful-shutdown.js";
 import {
@@ -291,8 +290,10 @@ import {
   fillModelConfigFromCurrent,
   resolveModelClasses,
   validateModelConfigPool,
+  validateModelConfigPoolWithWarnings,
 } from "../providers/model-config.js";
 import { refreshConfiguredProviderModelCatalogs } from "../providers/model-scrape.js";
+import { validateProviderSelection } from "../providers/provider-selection.js";
 import {
   providerCapabilityName,
   providerThrottleKey,
@@ -2643,7 +2644,15 @@ async function composeStart(
   let requestedRestartTransitionId: string | undefined;
   let updateToolDepsFor: ((selfId: string) => UpdateToolDeps) | undefined;
 
-  const maintenanceDrainer = new MeshDrainer(gracefulShutdown, () => mesh.activeRunThreadIds(), "");
+  const maintenanceDrainer = new MeshDrainer(
+    gracefulShutdown,
+    () => mesh.runningThreadIds(),
+    "",
+    500,
+    () => {
+      mesh.cancelQueuedRuns();
+    }
+  );
   const maintenanceShutdown = new MaintenanceShutdownCoordinator({
     drain: maintenanceDrainer,
     notify: sendErrorSink ? { notify: sendErrorSink } : undefined,
@@ -2689,103 +2698,122 @@ async function composeStart(
       console.warn("[update] error sink writer unavailable — lifecycle pings disabled");
     }
 
-    updateToolDepsFor = (selfId) => ({
-      plan: { branch: deployBranch, drainTimeoutMs: UPDATE_DRAIN_TIMEOUT_MS },
-      hasCapability: (actorId, capability) => mesh.hasActiveCapability(actorId, capability),
-      maintenanceShutdown,
-      deps: {
-        git: new GitRunner(repoRoot),
-        build: restoringReadsOnRollback(
-          new BuildRunner(
-            packageDir,
-            { installMs: UPDATE_INSTALL_TIMEOUT_MS, buildMs: UPDATE_BUILD_TIMEOUT_MS },
-            (m) => console.log(m)
-          ),
-          () => restoreDbReads()
-        ),
-        coordinator: new SystemdCoordinatorRestarter({
-          cliPath: join(packageDir, "dist", "cli.js"),
-          dialedSocketPath: coordinatorSocketPath,
-          log: (m) => log.info("update_coordinator", { detail: m }),
-        }),
-        drain: new MeshDrainer(gracefulShutdown, () => mesh.activeRunThreadIds(), selfId),
-        onRestarting: async (newSha, branch, subject) => {
-          requestedRestartTransitionId = undefined;
-          requestedRestartTransitionId = await recordAndAnnounceRequestedRestart({
-            lifecycle: serviceLifecycleStore,
-            entries: selectedInboxEntriesForActor(selfId),
-            chatClient: chatClient ?? undefined,
-            targetSha: newSha,
-            branch,
-            subject,
-            onWarning: (event, fields) => log.warn(event, fields),
-          });
-        },
-        onCommitted: (newSha, branch) => {
-          try {
-            followerTriggerStore.createTrigger({
-              targetSha: newSha,
-              branch,
-            });
-            log.info("follower_update_trigger_persisted", {
-              targetSha: newSha,
-              branch,
-            });
-          } catch (tErr) {
-            log.warn("follower_update_trigger_persist_failed", {
-              targetSha: newSha,
-              branch,
-              err: tErr,
-            });
-          }
-        },
-        notify: sendErrorSink
+    updateToolDepsFor = (selfId) => {
+      const hub = followerHub;
+      return {
+        plan: { branch: deployBranch, drainTimeoutMs: UPDATE_DRAIN_TIMEOUT_MS },
+        hasCapability: (actorId, capability) => mesh.hasActiveCapability(actorId, capability),
+        maintenanceShutdown,
+        followerUpdate: hub
           ? {
-              notify: sendErrorSink,
+              readTrigger: () => followerTriggerStore.read(),
+              hasFailed: (followerId, targetSha) =>
+                followerTriggerStore.hasFailed(followerId, targetSha),
+              updateFollower: (followerId, opts) => hub.updateFollower(followerId, opts),
             }
           : undefined,
-        // Chat-independent durable marker for the worst states (e.g. a failed
-        // rollback) — same file the boot-flap alert appends to.
-        alertMarker: (text: string) => {
-          try {
-            mkdirSync(join(mcHome, "alerts"), { recursive: true });
+        deps: {
+          git: new GitRunner(repoRoot),
+          build: restoringReadsOnRollback(
+            new BuildRunner(
+              packageDir,
+              { installMs: UPDATE_INSTALL_TIMEOUT_MS, buildMs: UPDATE_BUILD_TIMEOUT_MS },
+              (m) => console.log(m)
+            ),
+            () => restoreDbReads()
+          ),
+          coordinator: new SystemdCoordinatorRestarter({
+            cliPath: join(packageDir, "dist", "cli.js"),
+            dialedSocketPath: coordinatorSocketPath,
+            log: (m) => log.info("update_coordinator", { detail: m }),
+          }),
+          drain: new MeshDrainer(
+            gracefulShutdown,
+            () => mesh.runningThreadIds(),
+            selfId,
+            500,
+            () => {
+              mesh.cancelQueuedRuns();
+            }
+          ),
+          onRestarting: async (newSha, branch, subject) => {
+            requestedRestartTransitionId = undefined;
+            requestedRestartTransitionId = await recordAndAnnounceRequestedRestart({
+              lifecycle: serviceLifecycleStore,
+              entries: selectedInboxEntriesForActor(selfId),
+              chatClient: chatClient ?? undefined,
+              targetSha: newSha,
+              branch,
+              subject,
+              onWarning: (event, fields) => log.warn(event, fields),
+            });
+          },
+          onCommitted: (newSha, branch) => {
+            try {
+              followerTriggerStore.createTrigger({
+                targetSha: newSha,
+                branch,
+              });
+              log.info("follower_update_trigger_persisted", {
+                targetSha: newSha,
+                branch,
+              });
+            } catch (tErr) {
+              log.warn("follower_update_trigger_persist_failed", {
+                targetSha: newSha,
+                branch,
+                err: tErr,
+              });
+            }
+          },
+          notify: sendErrorSink
+            ? {
+                notify: sendErrorSink,
+              }
+            : undefined,
+          // Chat-independent durable marker for the worst states (e.g. a failed
+          // rollback) — same file the boot-flap alert appends to.
+          alertMarker: (text: string) => {
+            try {
+              mkdirSync(join(mcHome, "alerts"), { recursive: true });
+              appendFileSync(
+                join(mcHome, "alerts", "last-failure.txt"),
+                `[${new Date().toISOString()}] ${text}\n`,
+                "utf8"
+              );
+            } catch {
+              /* best-effort marker */
+            }
+          },
+          recordAction: (text: string) => {
+            mkdirSync(join(mcHome, "audit"), { recursive: true });
             appendFileSync(
-              join(mcHome, "alerts", "last-failure.txt"),
+              join(mcHome, "audit", "update.log"),
               `[${new Date().toISOString()}] ${text}\n`,
               "utf8"
             );
-          } catch {
-            /* best-effort marker */
-          }
+          },
+          // A successful self-update is a committed mesh shutdown; route through
+          // shutdown("deploy") so all disposers are released in reverse order.
+          // The updater's exit code wins (it asks for 0: a committed deploy is
+          // a clean unit stop, not a failed one). If the pre-commit stop
+          // throws, shutdown never commits and the orchestrator has already
+          // reported restarting — log it (the detached rejection would
+          // otherwise be unhandled) and stay up so a later signal retries,
+          // exactly like the signal path.
+          exit: (code) => {
+            shutdown("deploy", code).catch((err) =>
+              log.error("shutdown_not_committed", {
+                err,
+                reason: "deploy",
+                action: "self-update restart aborted before commit; the service is still running",
+              })
+            );
+          },
+          log: (m) => console.log(m),
         },
-        recordAction: (text: string) => {
-          mkdirSync(join(mcHome, "audit"), { recursive: true });
-          appendFileSync(
-            join(mcHome, "audit", "update.log"),
-            `[${new Date().toISOString()}] ${text}\n`,
-            "utf8"
-          );
-        },
-        // A successful self-update is a committed mesh shutdown; route through
-        // shutdown("deploy") so all disposers are released in reverse order.
-        // The updater's exit code wins (it asks for 0: a committed deploy is
-        // a clean unit stop, not a failed one). If the pre-commit stop
-        // throws, shutdown never commits and the orchestrator has already
-        // reported restarting — log it (the detached rejection would
-        // otherwise be unhandled) and stay up so a later signal retries,
-        // exactly like the signal path.
-        exit: (code) => {
-          shutdown("deploy", code).catch((err) =>
-            log.error("shutdown_not_committed", {
-              err,
-              reason: "deploy",
-              action: "self-update restart aborted before commit; the service is still running",
-            })
-          );
-        },
-        log: (m) => console.log(m),
-      },
-    });
+      };
+    };
   } catch (err) {
     console.warn(
       `[update] self-update tool not mounted: ${err instanceof Error ? err.message : String(err)}`
@@ -3288,9 +3316,14 @@ async function composeStart(
       // here, before validation. Spawns arriving via root control retain their
       // original declaration so the mesh can derive class provenance directly,
       // and this call expands that declaration alongside every other spawn path.
-      return validateModelConfigPool(config, resolveModelClasses(modelClasses, req.modelConfig), {
-        portable: req.context?.type === "portable",
-      });
+      return validateModelConfigPoolWithWarnings(
+        config,
+        resolveModelClasses(modelClasses, req.modelConfig),
+        {
+          portable: req.context?.type === "portable",
+          allowPartial: true,
+        }
+      );
     },
     validateModel: (record, modelConfig) => {
       // Resolve before filling: fillModelConfigFromCurrent walks tuples, and a
@@ -3643,32 +3676,13 @@ async function composeStart(
       // resolves again the dispatch boundary hands it the real pool (#626). Report
       // it here so a restart surfaces the broken binding without waiting for a wake.
       mesh.reportModelClassFailure(id);
+      // Spawn-time pool validation runs before actor creation in `validateSpawn`.
+      // Existing actors are never retired at boot over model resolution (#1394):
+      // partial-bad pools run on resolvable entries, and all-bad pools fail at
+      // the next run through the standard failed-run report to the parent.
       const modelConfigPool: readonly RawProviderModelConfig[] =
         rec.modelConfig ??
         (rootBootModelConfig ? [rootBootModelConfig.modelConfig[0] as ProviderModelConfig] : []);
-      try {
-        for (const candidate of modelConfigPool) {
-          resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
-        }
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        const errorMsg = `worker ${id} spawn failed: declared modelConfig [${describeModelConfigPool(modelConfigPool)}] could not be resolved: ${reason}`;
-        console.error(`[mesh] ${errorMsg}`);
-
-        teardownActorMcp(id);
-        actors.patch(id, { status: "retired" });
-
-        mesh.recordEvent({
-          kind: "run_end",
-          actorId: id,
-          success: false,
-          detail: "spawn failed",
-          body: errorMsg,
-        });
-
-        routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
-        throw new Error(errorMsg);
-      }
 
       try {
         const inboxUrl = mcpHttp.addServer(`${id}:${INBOX_MCP_NAME}`, () =>
@@ -3857,6 +3871,12 @@ async function composeStart(
           modelConfig: [...modelConfigPool],
           resolveProvider: (selected) =>
             resolveProvider(config, selected.provider, selected.model, selected.effort),
+          // Validation-only probe for the pre-gate resolvability filter
+          // (#1394): same catalog boundary as resolveProvider, without
+          // constructing a provider per pool entry per run.
+          validatePoolEntry: (entry) => {
+            validateProviderSelection(config, entry.provider, entry.model, entry.effort);
+          },
           mcpServers: workerMcp,
           prepareRunMcp: (runId) => prepareRunMcp(runId),
           // E2E preserves the external-driver transport for the harness's

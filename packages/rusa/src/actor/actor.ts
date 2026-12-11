@@ -89,6 +89,14 @@ export interface ActorOptions {
   modelConfig: RawProviderModelConfig[];
   /** Resolve one declared candidate into the coding provider that will run it. */
   resolveProvider: (config: RawProviderModelConfig) => CodingProvider;
+  /**
+   * Cheap resolvability probe for one pool entry — catalog/shape validation
+   * only, never provider construction (#1394). When set, the pre-gate pool
+   * filter drops entries this probe rejects; when absent every entry is
+   * assumed resolvable, because probing by construction would build (and
+   * discard) a provider per entry per run.
+   */
+  validatePoolEntry?: (entry: RawProviderModelConfig) => void;
   /** MCP servers attached as this actor's tools. */
   mcpServers: McpServerSpec[];
   /**
@@ -950,7 +958,7 @@ export class Actor {
         // rejection) and re-gating re-selects the correct lane instead of
         // losing the run.
         for (;;) {
-          const gated = this.opts.gate(invoke, this.opts.modelConfig, responsive);
+          const gated = this.opts.gate(invoke, this.resolvableModelPool(), responsive);
           const gatedStart: RunStartHandle<RunResult> =
             gated instanceof Promise
               ? { result: gated, started: false, promote: () => {}, cancel: () => false }
@@ -1004,7 +1012,8 @@ export class Actor {
           }
         }
       } else {
-        result = await invoke(this.opts.modelConfig[0]);
+        const pool = this.resolvableModelPool();
+        result = await invoke(pool[0]);
       }
     } catch (err) {
       if (err instanceof RunStartCancelledError) {
@@ -1053,6 +1062,34 @@ export class Actor {
     if (state === this.lastPublishedRuntimeState) return;
     this.lastPublishedRuntimeState = state;
     this.opts.onRuntimeStateChanged?.(state);
+  }
+
+  /**
+   * Filter out pool entries that currently fail provider validation (#1394),
+   * falling back to the full pool when zero entries resolve so the run still
+   * fails through the standard failed-run path. Probing goes through the
+   * validation-only {@link ActorOptions.validatePoolEntry} hook: resolving a
+   * provider just to probe it would construct (and discard) one provider per
+   * entry per run, so without the hook every entry is assumed resolvable.
+   * Recovery actors are filtered the same way: the chain in
+   * {@link runWithPoolFallback} still iterates the declared pool, so a
+   * known-bad entry is never selected as primary but keeps its one accounted
+   * attempt if a run on a good entry fails.
+   */
+  private resolvableModelPool(): RawProviderModelConfig[] {
+    const validate = this.opts.validatePoolEntry;
+    if (!validate || this.opts.modelConfig.length <= 1) {
+      return this.opts.modelConfig;
+    }
+    const resolvable = this.opts.modelConfig.filter((entry) => {
+      try {
+        validate(entry);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    return resolvable.length > 0 ? resolvable : this.opts.modelConfig;
   }
 
   /**

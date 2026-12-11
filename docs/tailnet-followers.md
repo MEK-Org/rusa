@@ -333,7 +333,7 @@ Follower nodes report their active git `commitSha`, process generation, and
 
 ### Build and deploy trigger semantics
 
-Follower updates can be triggered via three paths:
+Follower updates can be triggered via four paths:
 1. **FollowerHub Gateway API** (authenticated via enrollment bearer token):
    - `POST /followers/:id/update` - triggers update for a single follower with optional `{ targetSha, branch }`.
    - `GET /followers/:id/update` - queries the last known update status of a follower.
@@ -343,7 +343,9 @@ Follower updates can be triggered via three paths:
    - `POST /api/mesh/followers/:id/update`
    - `GET /api/mesh/followers/:id/update`
    - `POST /api/mesh/followers/update-all`
-3. **Automatic leader-update trigger & reconciliation**:
+3. **Update MCP tool** (requires the `update` capability):
+   - `update_follower` (`follower_id`) - retries an update for one named follower whose automatic update previously failed for the active trigger's `targetSha` and `branch` (the release the leader is running), using the same `FollowerHub.updateFollower` path as the operator route. Refuses unless the reconciler has a recorded failure (`hasFailed`) for that follower against the active trigger, or while a leader maintenance shutdown is pending.
+4. **Automatic leader-update trigger & reconciliation**:
    - When the leader self-updates via the `update` tool, `executeUpdate` persists an active `FollowerUpdateTrigger` to `<mcHome>/data/follower-update-trigger.json` *after* the update is committed and drained, immediately before the restart exit. A failed or timed-out leader update never writes a trigger — and neither does one that fails after a green build, since that path rolls the checkout back to the old SHA and no trigger may name a revision the leader reverted.
    - The document is schema-versioned. A trigger file that is unparseable or of an unrecognised shape is reported through the application logger as invalid — distinctly from "no active trigger" — and never prevents the leader from starting.
    - **The replacement leader must survive its own boot before it moves anyone else.** Reconciliation is armed only once startup completes and the mesh is live, not when the follower gateway binds its socket. A leader that comes up far enough to open a port and then dies therefore dispatches nothing. This is the automated form of the operator-verification step that previously guarded the same risk: the leader demonstrating it can run the revision is what authorises propagating it. Followers that connect before arming are reconciled at arming, not dropped.
@@ -398,21 +400,29 @@ URL rewrites, host-job tools, Understanding mounts, provider/model changes and
 interrupt/preemption are not portable yet. Start with local file tasks and the
 ordinary inbox/mesh tools.
 
-The one file path that is portable is downloading (#1013). A follower-hosted
-actor's Chat `download_attachment` and Drive `download_file` still authorize on
-the leader (space and folder grants, the attachment byte limit and Drive read
-events stay there). The leader then sends the follower a protocol-9 `fileOp`
-command, and the follower calls Google with its own credentials, writing a new
-file inside that actor's working directory. Those credentials are the
-follower's `client.json` plus `token.json` (Chat) or `drive-token.json` (Drive).
+Portable file operations are Chat `download_attachment`, Drive `download_file`,
+and follower-local Chat `filePath` attachment uploads (`upload_attachment` and
+`send_message` with `attachments.filePath`, when the follower advertises
+`chatAttachmentUpload`) (#1013). A follower-hosted actor's Chat and Drive file
+tools still authorize on the leader (space and folder grants, the attachment
+byte limit and Drive read events stay there). The leader then sends the follower
+a protocol-9 `fileOp` command, and the follower calls Google with its own
+credentials, reading from or writing a new file inside that actor's working
+directory. Those credentials are the follower's `client.json` plus `token.json`
+(Chat) or `drive-token.json` (Drive). For Chat, `chat.messages.readonly` on the
+follower's `token.json` covers downloads only; follower-local `filePath` uploads
+use the follower's own credential and require a scope that can create messages —
+`chat.messages`, or Google's narrower `chat.messages.create` (inline
+`contentBase64` uploads still use the leader's credential).
 A follower started by `rusa start` reads them from its `chat.gchatConfigDir`, or
 `~/.config/gchat` if that is unset. The standalone `follower.js` build loads no
 config, so it always reads `~/.config/gchat`. A follower
 without them refuses and names the missing files, and the tool returns that
-refusal unchanged. A download the follower has not answered within 30 minutes
-fails the tool call, though the file may still appear afterwards. A v8
-follower's actors keep the "(see #812)" refusal, as does Slack. Uploads and
-sending files from a follower are not portable yet.
+refusal unchanged. A file operation the follower has not answered within 30
+minutes fails the tool call, though a download may still appear afterwards. A v8
+follower's actors keep the "(see #812)" download refusal, as does Slack; a
+follower without `chatAttachmentUpload` keeps the "(see #795)" upload refusal.
+Slack file operations from a follower are not portable yet.
 A bwrap-sandboxed worker sees both the default and the configured credential
 directory as empty. An unsandboxed follower, which includes every macOS
 follower, gives its actors no such mask. Desktop capture/control and macOS permissions remain

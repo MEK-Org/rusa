@@ -12,6 +12,7 @@ import {
   type InboxPayload,
   type InboxRepository,
   type MarkHandledResult,
+  VOICE_INBOX_PAYLOAD_TYPE,
   validateInboxPayload,
 } from "../../repositories/inbox-repository.js";
 
@@ -359,6 +360,40 @@ export class SqliteInboxRepository implements InboxRepository {
       this.committed({ kind: INBOX_MUTATION_EFFECT, handled: { actorId, results }, appended: [] });
     }
     return results;
+  }
+
+  markVoiceSessionAnswered(
+    actorId: string,
+    humanId: string,
+    sessionId: string,
+    answeredMessageId: string,
+    answeredAt = this.now()
+  ): number {
+    if (!Number.isFinite(answeredAt.getTime())) throw new Error("invalid answeredAt");
+    // Only seen entries: a run starts with its inbox marked seen, and work
+    // that arrives during the run stays unseen until the next run is queued.
+    // So a reply, even one already in flight when a new memo preempted its
+    // run, never stamps a memo that no run has been shown (#1400).
+    return this.db
+      .prepare(
+        `UPDATE actor_inbox_entries
+         SET payload_json = json_set(payload_json, '$.answeredAt', ?, '$.answeredMessageId', ?)
+         WHERE actor_id = ?
+           AND handled_at IS NULL
+           AND seen_at IS NOT NULL
+           AND json_extract(payload_json, '$.type') = ?
+           AND json_extract(payload_json, '$.fromId') = ?
+           AND json_extract(payload_json, '$.sessionId') = ?
+           AND json_extract(payload_json, '$.answeredAt') IS NULL`
+      )
+      .run(
+        answeredAt.toISOString(),
+        answeredMessageId,
+        actorId,
+        VOICE_INBOX_PAYLOAD_TYPE,
+        humanId,
+        sessionId
+      ).changes;
   }
 
   replaceEntries(

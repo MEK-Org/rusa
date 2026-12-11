@@ -8,16 +8,13 @@ import {
 import { isResponsiveNudge, type RunNudge } from "../actor/trigger-runner.js";
 import type { RawProviderModelConfig } from "../providers/model-config.js";
 import { decodeInboxInterruption } from "../repositories/inbox-interruption.js";
-import type { InboxEntry, InboxRepository } from "../repositories/inbox-repository.js";
+import {
+  type InboxEntry,
+  type InboxRepository,
+  VOICE_INBOX_PAYLOAD_TYPE,
+} from "../repositories/inbox-repository.js";
 
-/**
- * The durable payload type a voice memo is delivered under, written by the
- * human-message producer and read back here. Voice keeps its quick-start and
- * coalesce-kill timing, and the fact that the pending work is voice is itself
- * durable, so dispatch reads it from the entry rather than receiving it as an
- * argument.
- */
-export const VOICE_INBOX_PAYLOAD_TYPE = "human.voice";
+export { VOICE_INBOX_PAYLOAD_TYPE };
 
 /**
  * The declared tuple a queued run has actually reserved — populated the
