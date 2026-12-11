@@ -3,11 +3,9 @@ import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
-  existsSync,
   fstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   readSync,
   rmSync,
@@ -44,6 +42,7 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const KIMI_TERMINAL_REASON_BUDGET = 300;
 const KIMI_LOG_TAIL_BYTES = 64 * 1024;
 const KIMI_LOG_MTIME_SLACK_MS = 1000;
+const KIMI_SESSION_INDEX_TAIL_BYTES = 256 * 1024;
 
 /**
  * Kimi coding CLI provider — targets kimi-code 0.22.1 interface.
@@ -139,107 +138,197 @@ function parseStreamJson(raw: string): ParsedStreamJson {
   return { responseText, sessionId, errorLine };
 }
 
-function collectKimiLogFiles(
-  dir: string,
-  sessionId: string | undefined,
-  minMtimeMs: number,
-  out: string[]
-): void {
-  if (!existsSync(dir)) return;
-  try {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        collectKimiLogFiles(full, sessionId, minMtimeMs, out);
-      } else if (
-        entry.isFile() &&
-        entry.name === "kimi-code.log" &&
-        (!sessionId || full.includes(sessionId))
-      ) {
-        try {
-          if (statSync(full).mtimeMs >= minMtimeMs) {
-            out.push(full);
-          }
-        } catch {
-          // File disappeared between readdir and stat — skip
-        }
-      }
-    }
-  } catch {
-    return;
-  }
-}
-
-function readTailUtf8(filePath: string, maxBytes: number): string {
+function readTailUtf8(filePath: string, maxBytes: number): { text: string; truncated: boolean } {
   const fd = openSync(filePath, "r");
   try {
     const size = fstatSync(fd).size;
     const start = Math.max(0, size - maxBytes);
     const length = size - start;
-    if (length <= 0) return "";
+    if (length <= 0) return { text: "", truncated: false };
     const buf = Buffer.allocUnsafe(length);
     const bytesRead = readSync(fd, buf, 0, length, start);
-    return buf.subarray(0, bytesRead).toString("utf8");
+    return { text: buf.subarray(0, bytesRead).toString("utf8"), truncated: start > 0 };
   } finally {
     closeSync(fd);
   }
 }
 
+/** Lines of a bounded tail, dropping a leading partial line when the tail was cut. */
+function readTailLines(filePath: string, maxBytes: number): string[] {
+  const { text, truncated } = readTailUtf8(filePath, maxBytes);
+  const lines = text.split("\n");
+  if (truncated) lines.shift();
+  return lines;
+}
+
+const SAFE_PATH_COMPONENT_RE = /^[\w.-]+$/;
+
 /**
- * Fallback for failed Kimi runs where stream-json stdout carried no error line
- * (e.g. non-retryable request failures that Kimi logs via `logRequestFailure`
- * without dispatching `turn.step.retrying`). Reads only bounded tails of log
- * files modified since `runStartedAt`, filters to lines timestamped at or
- * after `runStartedAt`, and returns the last `llm request failed` line verbatim.
+ * Resolve the failed run's own session log through Kimi's session index.
+ *
+ * Kimi (2.9.1) appends `{sessionId, sessionDir, workDir}` to
+ * `$KIMI_CODE_HOME/session_index.jsonl` and writes each session's log to
+ * `<sessionDir>/logs/kimi-code.log`. A sandboxed run records `sessionDir` as its
+ * in-sandbox path, so the entry is mapped into `storeRoot` by its components
+ * below the last `sessions` directory. Only an exact `sessionId` match whose final
+ * component is that id is accepted, and every component must be a plain name, so
+ * the result cannot leave `storeRoot/sessions`. Any miss returns undefined: the
+ * shared global log and other sessions' logs are never consulted, because a time
+ * window alone cannot attribute a line to this run.
+ */
+function resolveKimiSessionLogPath(storeRoot: string, sessionId: string): string | undefined {
+  let lines: string[];
+  try {
+    lines = readTailLines(join(storeRoot, "session_index.jsonl"), KIMI_SESSION_INDEX_TAIL_BYTES);
+  } catch {
+    return undefined;
+  }
+  let sessionDir: string | undefined;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (typeof record !== "object" || record === null) continue;
+    const entry = record as Record<string, unknown>;
+    if (entry.sessionId !== sessionId) continue;
+    // The latest record for the id wins; one without a sessionDir retires it.
+    sessionDir = typeof entry.sessionDir === "string" ? entry.sessionDir : undefined;
+  }
+  if (!sessionDir) return undefined;
+
+  const components = sessionDir.split(/[\\/]/).filter((c) => c.length > 0);
+  const sessionsIdx = components.lastIndexOf("sessions");
+  if (sessionsIdx < 0) return undefined;
+  const relative = components.slice(sessionsIdx + 1);
+  if (relative.length === 0 || relative[relative.length - 1] !== sessionId) return undefined;
+  if (relative.some((c) => c === "." || c === ".." || !SAFE_PATH_COMPONENT_RE.test(c))) {
+    return undefined;
+  }
+  return join(storeRoot, "sessions", ...relative, "logs", "kimi-code.log");
+}
+
+/**
+ * Parse the `key=value` pairs Kimi's file-log formatter renders (2.9.1
+ * `formatPair`): a key is `[\w.-]+` or a quoted string, and a value is either a
+ * bare token without whitespace, `=`, `"` or `\`, or a double-quoted string with
+ * `\\`, `\"` and `\n` escapes. Returns undefined on any token it cannot parse.
+ */
+function parseKimiLogPairs(text: string): Map<string, string> | undefined {
+  const pairs = new Map<string, string>();
+  let i = 0;
+  const readQuoted = (): string | undefined => {
+    // text[i] === '"'
+    i++;
+    let out = "";
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "\\") {
+        const next = text[i + 1];
+        if (next === "n") out += "\n";
+        else if (next === "\\" || next === '"') out += next;
+        else return undefined;
+        i += 2;
+      } else if (ch === '"') {
+        i++;
+        return out;
+      } else {
+        out += ch;
+        i++;
+      }
+    }
+    return undefined;
+  };
+  const readBare = (stop: RegExp): string => {
+    const startIdx = i;
+    while (i < text.length && !stop.test(text[i] as string)) i++;
+    return text.slice(startIdx, i);
+  };
+  while (i < text.length) {
+    while (text[i] === " ") i++;
+    if (i >= text.length) break;
+    const key = text[i] === '"' ? readQuoted() : readBare(/[=\s]/);
+    if (key === undefined || key.length === 0 || text[i] !== "=") return undefined;
+    i++;
+    const value = text[i] === '"' ? readQuoted() : readBare(/\s/);
+    if (value === undefined) return undefined;
+    if (i < text.length && text[i] !== " ") return undefined;
+    pairs.set(key, value);
+  }
+  return pairs;
+}
+
+/**
+ * Kimi's terminal request-failure line (2.9.1 `logRequestFailure` through the
+ * file formatter): `<ISO time> WARN  llm request failed  <pairs>`. The message must
+ * match exactly, so the `llm request failed; retrying indefinitely` backoff warning
+ * never matches.
+ */
+const KIMI_REQUEST_FAILURE_LINE_RE =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z) (?:ERROR|WARN ) llm request failed {2}(.+)$/;
+
+/**
+ * Render only the allowlisted provider error fields of a terminal failure line:
+ * `errorName`, `statusCode` and `errorMessage`. Request-source fields, the model
+ * alias and `diagnostics` (which carries the provider trace id) are dropped.
+ */
+function renderKimiRequestFailure(pairs: Map<string, string>): string | undefined {
+  const errorName = pairs.get("errorName");
+  if (!errorName) return undefined;
+  const statusCode = pairs.get("statusCode");
+  const errorMessage = pairs.get("errorMessage");
+  let rendered = /^\d{3}$/.test(statusCode ?? "") ? `${errorName} (${statusCode})` : errorName;
+  if (errorMessage) rendered += `: ${errorMessage}`;
+  return rendered;
+}
+
+/**
+ * Fallback for failed Kimi runs whose stream-json stdout carried no error line
+ * (e.g. a non-retryable request failure that Kimi logs via `logRequestFailure`
+ * without dispatching `turn.step.retrying`). Reads only the bounded tail of the
+ * failed run's own session log (resolved by exact session-index match), skips a
+ * log untouched since the run started, keeps only terminal-failure lines
+ * timestamped at or after `runStartedAt`, and returns the latest one's allowlisted
+ * fields. Any miss — no session id, no index match, no log, or a line that does not
+ * parse — returns undefined so the existing diagnostic stays unchanged.
  */
 function readKimiFailureLogLine(
   storeRoot: string,
   sessionId: string | undefined,
   runStartedAt: string
 ): string | undefined {
+  if (!sessionId) return undefined;
   const startMs = Date.parse(runStartedAt);
   if (!Number.isFinite(startMs)) return undefined;
-  const minMtimeMs = startMs - KIMI_LOG_MTIME_SLACK_MS;
+  const logPath = resolveKimiSessionLogPath(storeRoot, sessionId);
+  if (!logPath) return undefined;
 
-  const candidates: string[] = [];
-  collectKimiLogFiles(join(storeRoot, "sessions"), sessionId, minMtimeMs, candidates);
-  if (candidates.length === 0 && sessionId) {
-    collectKimiLogFiles(join(storeRoot, "sessions"), undefined, minMtimeMs, candidates);
-  }
-  if (candidates.length === 0) {
-    const globalLog = join(storeRoot, "logs", "kimi-code.log");
-    try {
-      if (existsSync(globalLog) && statSync(globalLog).mtimeMs >= minMtimeMs) {
-        candidates.push(globalLog);
-      }
-    } catch {
-      // Ignore unreadable global log
-    }
+  let lines: string[];
+  try {
+    if (statSync(logPath).mtimeMs < startMs - KIMI_LOG_MTIME_SLACK_MS) return undefined;
+    lines = readTailLines(logPath, KIMI_LOG_TAIL_BYTES);
+  } catch {
+    return undefined;
   }
 
-  let latestTs = -1;
-  let latestLine: string | undefined;
-  for (const logPath of candidates) {
-    let text: string;
-    try {
-      text = readTailUtf8(logPath, KIMI_LOG_TAIL_BYTES);
-    } catch {
-      continue;
-    }
-    for (const rawLine of text.split("\n")) {
-      const line = rawLine.trim();
-      if (!line || !line.includes("llm request failed")) continue;
-      const spaceIdx = line.indexOf(" ");
-      if (spaceIdx <= 0) continue;
-      const lineMs = Date.parse(line.slice(0, spaceIdx));
-      if (!Number.isFinite(lineMs) || lineMs < startMs) continue;
-      if (lineMs >= latestTs) {
-        latestTs = lineMs;
-        latestLine = line;
-      }
-    }
+  let latest: string | undefined;
+  let latestMs = -1;
+  for (const raw of lines) {
+    const match = KIMI_REQUEST_FAILURE_LINE_RE.exec(raw.trimEnd());
+    if (!match) continue;
+    const lineMs = Date.parse(match[1] as string);
+    if (!Number.isFinite(lineMs) || lineMs < startMs || lineMs < latestMs) continue;
+    const pairs = parseKimiLogPairs(match[2] as string);
+    const rendered = pairs && renderKimiRequestFailure(pairs);
+    if (!rendered) continue;
+    latestMs = lineMs;
+    latest = rendered;
   }
-  return latestLine;
+  return latest;
 }
 
 /** Build the Kimi mcp.json shape for HTTP MCP servers. */
