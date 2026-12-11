@@ -45,6 +45,16 @@ const KIMI_TERMINAL_REASON_BUDGET = 300;
 const KIMI_LOG_TAIL_BYTES = 64 * 1024;
 const KIMI_LOG_MTIME_SLACK_MS = 1000;
 const KIMI_SESSION_INDEX_TAIL_BYTES = 256 * 1024;
+/** Most index bytes a fresh run may have appended and still be read in full. */
+const KIMI_FRESH_INDEX_MAX_BYTES = 64 * 1024;
+/** Most distinct sessions appended during one fresh run that are examined. */
+const KIMI_FRESH_SESSION_LIMIT = 8;
+/**
+ * Most bytes of a session's `agents/main/wire.jsonl` scanned for its first
+ * `turn.prompt`. The prompt rides in argv (at most 128 KiB per argument on
+ * Linux), preceded by the session metadata and the profile's system prompt.
+ */
+const KIMI_WIRE_PROMPT_SCAN_BYTES = 4 * 1024 * 1024;
 
 /**
  * Kimi coding CLI provider — targets kimi-code 0.22.1 interface.
@@ -232,20 +242,35 @@ function snapshotKimiSessionIndex(storeRoot: string): KimiIndexSnapshot | undefi
   return { size: opened.stat.size, dev: opened.stat.dev, ino: opened.stat.ino };
 }
 
+/** Read exactly `buf.length` bytes at `position`; false on EOF or a short file. */
+function readFullyAt(fd: number, buf: Buffer, position: number): boolean {
+  let filled = 0;
+  while (filled < buf.length) {
+    const n = readSync(fd, buf, filled, buf.length - filled, position + filled);
+    if (n <= 0) return false;
+    filled += n;
+  }
+  return true;
+}
+
+interface KimiIndexEntry {
+  sessionId: string;
+  sessionDir: string;
+}
+
 /**
- * Identify the session a failed fresh run created. Kimi (2.9.1) appends a
- * `{sessionId, sessionDir, workDir}` entry when it creates a session, before the
- * first turn runs, so the run's own session is among the records appended to the
- * index since `snapshot`. Only the appended bytes are read (bounded, same file,
- * starting on a line boundary, held to a regular file inside the canonical store),
- * and only when they name exactly one session id is it attributed to this run. Two
- * or more ids mean a concurrent session wrote to the same index, so no session is
- * attributed and the bare diagnostic stands.
+ * Read every index entry appended since `snapshot`, or undefined when that set
+ * cannot be observed completely: the index was replaced or did not grow, the
+ * snapshot offset is not on a line boundary, the appended range exceeds
+ * `KIMI_FRESH_INDEX_MAX_BYTES`, the read comes up short, the range ends inside a
+ * record, any appended line is not a `{sessionId, sessionDir}` record, or more
+ * than `KIMI_FRESH_SESSION_LIMIT` sessions appeared. A partial observation could
+ * make one session look like the only candidate, so it yields nothing.
  */
-function findFreshKimiSessionId(
+function readAppendedKimiIndexEntries(
   storeRoot: string,
   snapshot: KimiIndexSnapshot
-): string | undefined {
+): KimiIndexEntry[] | undefined {
   const opened = openContainedRegularFile(join(storeRoot, "session_index.jsonl"), storeRoot);
   if (opened.kind !== "open") return undefined;
   const { fd, stat } = opened;
@@ -257,18 +282,19 @@ function findFreshKimiSessionId(
     }
     if (snapshot.size > 0) {
       const prev = Buffer.alloc(1);
-      if (readSync(fd, prev, 0, 1, snapshot.size - 1) !== 1 || prev[0] !== 0x0a) return undefined;
+      if (!readFullyAt(fd, prev, snapshot.size - 1) || prev[0] !== 0x0a) return undefined;
     }
-    const length = Math.min(stat.size - snapshot.size, KIMI_SESSION_INDEX_TAIL_BYTES);
+    const length = stat.size - snapshot.size;
+    if (length > KIMI_FRESH_INDEX_MAX_BYTES) return undefined;
     const buf = Buffer.allocUnsafe(length);
-    const bytesRead = readSync(fd, buf, 0, length, snapshot.size);
-    appended = buf.subarray(0, bytesRead).toString("utf8");
+    if (!readFullyAt(fd, buf, snapshot.size) || buf[length - 1] !== 0x0a) return undefined;
+    appended = buf.toString("utf8");
   } catch {
     return undefined;
   } finally {
     closeSync(fd);
   }
-  const ids = new Set<string>();
+  const entries = new Map<string, KimiIndexEntry>();
   for (const raw of appended.split("\n")) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
@@ -276,33 +302,135 @@ function findFreshKimiSessionId(
     try {
       record = JSON.parse(trimmed);
     } catch {
-      continue;
+      return undefined;
     }
-    if (typeof record !== "object" || record === null) continue;
-    const id = (record as Record<string, unknown>).sessionId;
-    if (typeof id === "string" && id) ids.add(id);
+    if (typeof record !== "object" || record === null) return undefined;
+    const { sessionId, sessionDir } = record as Record<string, unknown>;
+    if (typeof sessionId !== "string" || !sessionId || typeof sessionDir !== "string") {
+      return undefined;
+    }
+    entries.set(sessionId, { sessionId, sessionDir });
+    if (entries.size > KIMI_FRESH_SESSION_LIMIT) return undefined;
   }
-  if (ids.size !== 1) return undefined;
-  return ids.values().next().value;
+  return [...entries.values()];
+}
+
+/**
+ * The text of the first `turn.prompt` record in a session's main-agent wire
+ * (`<session>/agents/main/wire.jsonl`). Kimi 2.9.1 writes it durably when the
+ * turn begins, before the first provider request, with the prompt verbatim as
+ * text input parts. Returns undefined when the wire cannot be read inside the
+ * store, a record before it is not JSON, the input has a non-text part, or no
+ * prompt appears within `KIMI_WIRE_PROMPT_SCAN_BYTES`.
+ */
+function readFirstKimiTurnPrompt(sessionPath: string, storeRoot: string): string | undefined {
+  const opened = openContainedRegularFile(
+    join(sessionPath, "agents", "main", "wire.jsonl"),
+    join(storeRoot, "sessions")
+  );
+  if (opened.kind !== "open") return undefined;
+  const { fd, stat } = opened;
+  let text: string;
+  try {
+    const length = Math.min(stat.size, KIMI_WIRE_PROMPT_SCAN_BYTES);
+    const buf = Buffer.allocUnsafe(length);
+    if (!readFullyAt(fd, buf, 0)) return undefined;
+    text = buf.toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+  const lines = text.split("\n");
+  lines.pop(); // incomplete (or empty) final segment
+  for (const raw of lines) {
+    if (!raw.trim()) continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+    if (typeof record !== "object" || record === null) return undefined;
+    const entry = record as Record<string, unknown>;
+    if (entry.type !== "turn.prompt") continue;
+    if (!Array.isArray(entry.input)) return undefined;
+    let prompt = "";
+    for (const part of entry.input as unknown[]) {
+      if (typeof part !== "object" || part === null) return undefined;
+      const { type, text: partText } = part as Record<string, unknown>;
+      if (type !== "text" || typeof partText !== "string") return undefined;
+      prompt += partText;
+    }
+    return prompt;
+  }
+  return undefined;
+}
+
+/**
+ * Identify the session a failed fresh run created, by positive correlation only.
+ * Kimi (2.9.1) has no launch flag that names or binds a new session (`-S <id>`
+ * resumes an existing one), so the run's session is found among those appended
+ * to the index since `snapshot` (Kimi appends at creation, before the first
+ * turn) and is attributed only if its first `turn.prompt` is exactly the prompt
+ * this run passed. Being the sole appended session is not enough: a run that
+ * fails before indexing itself would otherwise inherit a concurrent session's
+ * refusal. No match, two matches, or an incompletely observed append returns
+ * undefined and the bare diagnostic stands.
+ */
+function findFreshKimiSessionPath(
+  storeRoot: string,
+  snapshot: KimiIndexSnapshot,
+  prompt: string
+): string | undefined {
+  const entries = readAppendedKimiIndexEntries(storeRoot, snapshot);
+  if (!entries) return undefined;
+  let matched: string | undefined;
+  for (const entry of entries) {
+    const sessionPath = mapKimiSessionDir(storeRoot, entry.sessionId, entry.sessionDir);
+    if (!sessionPath || readFirstKimiTurnPrompt(sessionPath, storeRoot) !== prompt) continue;
+    if (matched !== undefined) return undefined;
+    matched = sessionPath;
+  }
+  return matched;
 }
 
 const SAFE_PATH_COMPONENT_RE = /^[\w.-]+$/;
 
 /**
- * Resolve the failed run's own session log through Kimi's session index.
+ * Map an index entry's recorded `sessionDir` into `storeRoot`. A sandboxed run
+ * records its in-sandbox path, so only the components below the last `sessions`
+ * directory are used; the final component must be the session id and every
+ * component a plain name. The host read itself is later held to a regular file
+ * inside the canonical `storeRoot/sessions` by `openContainedRegularFile`.
+ */
+function mapKimiSessionDir(
+  storeRoot: string,
+  sessionId: string,
+  sessionDir: string
+): string | undefined {
+  const components = sessionDir.split(/[\\/]/).filter((c) => c.length > 0);
+  const sessionsIdx = components.lastIndexOf("sessions");
+  if (sessionsIdx < 0) return undefined;
+  const relative = components.slice(sessionsIdx + 1);
+  if (relative.length === 0 || relative[relative.length - 1] !== sessionId) return undefined;
+  if (relative.some((c) => c === "." || c === ".." || !SAFE_PATH_COMPONENT_RE.test(c))) {
+    return undefined;
+  }
+  return join(storeRoot, "sessions", ...relative);
+}
+
+/**
+ * Resolve a resumed run's own session directory through Kimi's session index.
  *
  * Kimi (2.9.1) appends `{sessionId, sessionDir, workDir}` to
  * `$KIMI_CODE_HOME/session_index.jsonl` and writes each session's log to
- * `<sessionDir>/logs/kimi-code.log`. A sandboxed run records `sessionDir` as its
- * in-sandbox path, so the entry is mapped into `storeRoot` by its components
- * below the last `sessions` directory. Only an exact `sessionId` match whose final
- * component is that id is accepted, and every component must be a plain name; the
- * read itself is then held to a regular file inside the canonical
- * `storeRoot/sessions` by `readContainedTail`. Any miss returns undefined: the
+ * `<sessionDir>/logs/kimi-code.log`. Only an exact `sessionId` match is accepted,
+ * mapped into the store by `mapKimiSessionDir`. Any miss returns undefined: the
  * shared global log and other sessions' logs are never consulted, because a time
  * window alone cannot attribute a line to this run.
  */
-function resolveKimiSessionLogPath(storeRoot: string, sessionId: string): string | undefined {
+function resolveKimiSessionPath(storeRoot: string, sessionId: string): string | undefined {
   const index = readContainedTail(
     join(storeRoot, "session_index.jsonl"),
     storeRoot,
@@ -326,16 +454,7 @@ function resolveKimiSessionLogPath(storeRoot: string, sessionId: string): string
     sessionDir = typeof entry.sessionDir === "string" ? entry.sessionDir : undefined;
   }
   if (!sessionDir) return undefined;
-
-  const components = sessionDir.split(/[\\/]/).filter((c) => c.length > 0);
-  const sessionsIdx = components.lastIndexOf("sessions");
-  if (sessionsIdx < 0) return undefined;
-  const relative = components.slice(sessionsIdx + 1);
-  if (relative.length === 0 || relative[relative.length - 1] !== sessionId) return undefined;
-  if (relative.some((c) => c === "." || c === ".." || !SAFE_PATH_COMPONENT_RE.test(c))) {
-    return undefined;
-  }
-  return join(storeRoot, "sessions", ...relative, "logs", "kimi-code.log");
+  return mapKimiSessionDir(storeRoot, sessionId, sessionDir);
 }
 
 /**
@@ -420,31 +539,30 @@ function renderKimiRequestFailure(pairs: Map<string, string>): string | undefine
  * Fallback for failed Kimi runs whose stream-json stdout carried no error line
  * (e.g. a non-retryable request failure that Kimi logs via `logRequestFailure`
  * without dispatching `turn.step.retrying`). Reads only the bounded tail of the
- * failed run's own session log (resolved by exact session-index match), skips a
- * log untouched since the run started, keeps only terminal-failure lines
- * timestamped at or after `runStartedAt`, and returns the latest one's allowlisted
- * fields. Any miss — no session id, no index match, no log, or a line without an
- * `errorName` — returns undefined so the existing diagnostic stays unchanged.
+ * failed run's own session log (`<sessionPath>/logs/kimi-code.log`), skips a log
+ * untouched since the run started, keeps only terminal-failure lines timestamped
+ * at or after `runStartedAt`, and returns the latest one's allowlisted fields.
+ * Any miss — no attributed session, no log, or a line without an `errorName` —
+ * returns undefined so the existing diagnostic stays unchanged.
  *
- * Session id source: Kimi 2.9.1 writes `session.resume_hint` only after a turn
+ * Session source: Kimi 2.9.1 writes `session.resume_hint` only after a turn
  * completes (a failed turn throws first), so on a failed run the stream-side
- * session id is undefined. A resumed run uses its requested `-r` id; a fresh run
- * uses the single session id appended to the index during the run
- * (`findFreshKimiSessionId`), and gets no fallback when a concurrent session makes
- * that ambiguous. The session index is read through a bounded tail and entries are
- * appended only at session creation, so in a shared unsandboxed home a long-lived
- * resumed session's entry can fall outside the tail; that also returns undefined.
+ * session id is undefined. A resumed run uses its requested `-r` id through an
+ * exact session-index match (`resolveKimiSessionPath`); that index read is a
+ * bounded tail and entries are appended only at session creation, so in a shared
+ * unsandboxed home a long-lived resumed session's entry can fall outside it and
+ * return undefined. A fresh run uses only a session positively correlated with
+ * this run's prompt (`findFreshKimiSessionPath`).
  */
 function readKimiFailureLogLine(
   storeRoot: string,
-  sessionId: string | undefined,
+  sessionPath: string | undefined,
   runStartedAt: string
 ): string | undefined {
-  if (!sessionId) return undefined;
+  if (!sessionPath) return undefined;
   const startMs = Date.parse(runStartedAt);
   if (!Number.isFinite(startMs)) return undefined;
-  const logPath = resolveKimiSessionLogPath(storeRoot, sessionId);
-  if (!logPath) return undefined;
+  const logPath = join(sessionPath, "logs", "kimi-code.log");
 
   const log = readContainedTail(logPath, join(storeRoot, "sessions"), KIMI_LOG_TAIL_BYTES);
   if (!log || log.mtimeMs < startMs - KIMI_LOG_MTIME_SLACK_MS) return undefined;
@@ -547,8 +665,9 @@ export class KimiProvider implements CodingProvider {
     const kimiStoreRoot = opts.sandbox
       ? kimiSessionStoreDir(opts.sandbox.worktreePath)
       : process.env.KIMI_CODE_HOME || join(homedir(), ".kimi-code");
-    // A fresh run's session id is only discoverable from what Kimi appends to the
-    // session index during the run; snapshot it just before spawn.
+    // A fresh run's session can only be found among those Kimi appends to the
+    // session index during the run (then matched on this run's prompt); snapshot
+    // the index just before spawn.
     let freshIndexSnapshot: KimiIndexSnapshot | undefined;
     const tempPaths: string[] = [];
 
@@ -759,15 +878,16 @@ export class KimiProvider implements CodingProvider {
           const baseOutput = responseText || rawOutput;
           let output = baseOutput;
           if (exitCode !== 0) {
+            const resumedId = sessionId ?? opts.session?.id;
             const terminalError =
               errorLine ??
               readKimiFailureLogLine(
                 kimiStoreRoot,
-                sessionId ??
-                  opts.session?.id ??
-                  (freshIndexSnapshot
-                    ? findFreshKimiSessionId(kimiStoreRoot, freshIndexSnapshot)
-                    : undefined),
+                resumedId !== undefined
+                  ? resolveKimiSessionPath(kimiStoreRoot, resumedId)
+                  : freshIndexSnapshot
+                    ? findFreshKimiSessionPath(kimiStoreRoot, freshIndexSnapshot, launchPrompt)
+                    : undefined,
                 runStartedAt
               );
             if (terminalError) {
