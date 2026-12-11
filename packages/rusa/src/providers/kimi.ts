@@ -11,6 +11,7 @@ import {
   readSync,
   realpathSync,
   rmSync,
+  type Stats,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -139,41 +140,63 @@ function parseStreamJson(raw: string): ParsedStreamJson {
   return { responseText, sessionId, errorLine };
 }
 
+type ContainedOpen =
+  | { kind: "open"; fd: number; stat: Stats }
+  | { kind: "missing" }
+  | { kind: "rejected" };
+
+/**
+ * Open `filePath` for a host read only if it is a regular file whose canonical
+ * path lies strictly inside the canonical `root`. Kimi's store is actor-writable
+ * sandbox state, so a lexical path check alone cannot establish where the host read
+ * lands: the path is canonicalized, opened with `O_NOFOLLOW | O_NONBLOCK` (so a
+ * FIFO cannot block the read), and the opened fd must be a regular file. On
+ * `"open"` the caller owns `fd` and must close it.
+ */
+function openContainedRegularFile(filePath: string, root: string): ContainedOpen {
+  let fd: number;
+  try {
+    const canonicalRoot = realpathSync(root);
+    const canonicalPath = realpathSync(filePath);
+    if (!canonicalPath.startsWith(canonicalRoot + sep)) return { kind: "rejected" };
+    fd = openSync(
+      canonicalPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK
+    );
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT"
+      ? { kind: "missing" }
+      : { kind: "rejected" };
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (stat.isFile()) return { kind: "open", fd, stat };
+  } catch {
+    /* fall through to close */
+  }
+  closeSync(fd);
+  return { kind: "rejected" };
+}
+
 interface ContainedTail {
   lines: string[];
   mtimeMs: number;
 }
 
 /**
- * Read the bounded tail of `filePath` only if it is a regular file whose canonical
- * path lies strictly inside the canonical `root`. Kimi's store is actor-writable
- * sandbox state, so a lexical path check alone cannot establish where the host read
- * lands: the path is canonicalized, opened with `O_NOFOLLOW | O_NONBLOCK` (so a
- * FIFO cannot block the read), and the opened fd must be a regular file; mtime and
- * tail both come from that fd. Returns undefined when
- * the boundary cannot be established. A leading partial line is dropped when the
- * tail was cut.
+ * Read the bounded tail of `filePath` through `openContainedRegularFile`; mtime and
+ * tail both come from the opened fd. Returns undefined when the boundary cannot be
+ * established. A leading partial line is dropped when the tail was cut.
  */
 function readContainedTail(
   filePath: string,
   root: string,
   maxBytes: number
 ): ContainedTail | undefined {
-  let fd: number;
+  const opened = openContainedRegularFile(filePath, root);
+  if (opened.kind !== "open") return undefined;
+  const { fd, stat } = opened;
   try {
-    const canonicalRoot = realpathSync(root);
-    const canonicalPath = realpathSync(filePath);
-    if (!canonicalPath.startsWith(canonicalRoot + sep)) return undefined;
-    fd = openSync(
-      canonicalPath,
-      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK
-    );
-  } catch {
-    return undefined;
-  }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) return undefined;
     const start = Math.max(0, stat.size - maxBytes);
     const length = stat.size - start;
     if (length <= 0) return { lines: [], mtimeMs: stat.mtimeMs };
@@ -187,6 +210,80 @@ function readContainedTail(
   } finally {
     closeSync(fd);
   }
+}
+
+/** Identity and length of Kimi's session index when a fresh run starts. */
+interface KimiIndexSnapshot {
+  size: number;
+  dev: number | undefined;
+  ino: number | undefined;
+}
+
+/**
+ * Snapshot the session index before a fresh run spawns. A missing index is an
+ * empty snapshot (Kimi creates it on first use); an index that exists but fails
+ * the store boundary yields undefined, so the fresh-session lookup is skipped.
+ */
+function snapshotKimiSessionIndex(storeRoot: string): KimiIndexSnapshot | undefined {
+  const opened = openContainedRegularFile(join(storeRoot, "session_index.jsonl"), storeRoot);
+  if (opened.kind === "missing") return { size: 0, dev: undefined, ino: undefined };
+  if (opened.kind !== "open") return undefined;
+  closeSync(opened.fd);
+  return { size: opened.stat.size, dev: opened.stat.dev, ino: opened.stat.ino };
+}
+
+/**
+ * Identify the session a failed fresh run created. Kimi (2.9.1) appends a
+ * `{sessionId, sessionDir, workDir}` entry when it creates a session, before the
+ * first turn runs, so the run's own session is among the records appended to the
+ * index since `snapshot`. Only the appended bytes are read (bounded, same file,
+ * starting on a line boundary, held to a regular file inside the canonical store),
+ * and only when they name exactly one session id is it attributed to this run. Two
+ * or more ids mean a concurrent session wrote to the same index, so no session is
+ * attributed and the bare diagnostic stands.
+ */
+function findFreshKimiSessionId(
+  storeRoot: string,
+  snapshot: KimiIndexSnapshot
+): string | undefined {
+  const opened = openContainedRegularFile(join(storeRoot, "session_index.jsonl"), storeRoot);
+  if (opened.kind !== "open") return undefined;
+  const { fd, stat } = opened;
+  let appended: string;
+  try {
+    if (stat.size <= snapshot.size) return undefined;
+    if (snapshot.ino !== undefined && (stat.ino !== snapshot.ino || stat.dev !== snapshot.dev)) {
+      return undefined;
+    }
+    if (snapshot.size > 0) {
+      const prev = Buffer.alloc(1);
+      if (readSync(fd, prev, 0, 1, snapshot.size - 1) !== 1 || prev[0] !== 0x0a) return undefined;
+    }
+    const length = Math.min(stat.size - snapshot.size, KIMI_SESSION_INDEX_TAIL_BYTES);
+    const buf = Buffer.allocUnsafe(length);
+    const bytesRead = readSync(fd, buf, 0, length, snapshot.size);
+    appended = buf.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+  const ids = new Set<string>();
+  for (const raw of appended.split("\n")) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (typeof record !== "object" || record === null) continue;
+    const id = (record as Record<string, unknown>).sessionId;
+    if (typeof id === "string" && id) ids.add(id);
+  }
+  if (ids.size !== 1) return undefined;
+  return ids.values().next().value;
 }
 
 const SAFE_PATH_COMPONENT_RE = /^[\w.-]+$/;
@@ -329,14 +426,14 @@ function renderKimiRequestFailure(pairs: Map<string, string>): string | undefine
  * fields. Any miss — no session id, no index match, no log, or a line without an
  * `errorName` — returns undefined so the existing diagnostic stays unchanged.
  *
- * Coverage boundary: Kimi 2.9.1 writes `session.resume_hint` only after a turn
+ * Session id source: Kimi 2.9.1 writes `session.resume_hint` only after a turn
  * completes (a failed turn throws first), so on a failed run the stream-side
- * session id is always undefined and only `opts.session.id` reaches this lookup.
- * The fallback therefore covers resumed runs only; a failure on a fresh session
- * (no prior `-r` id) keeps the bare diagnostic. The session index is read through
- * a bounded tail and entries are appended only at session creation, so in a shared
- * unsandboxed home a long-lived session's entry can fall outside the tail; that
- * also returns undefined.
+ * session id is undefined. A resumed run uses its requested `-r` id; a fresh run
+ * uses the single session id appended to the index during the run
+ * (`findFreshKimiSessionId`), and gets no fallback when a concurrent session makes
+ * that ambiguous. The session index is read through a bounded tail and entries are
+ * appended only at session creation, so in a shared unsandboxed home a long-lived
+ * resumed session's entry can fall outside the tail; that also returns undefined.
  */
 function readKimiFailureLogLine(
   storeRoot: string,
@@ -447,6 +544,12 @@ export class KimiProvider implements CodingProvider {
     let spawnCommand = command;
     let spawnArgs = args;
     const spawnCwd = opts.sandbox ? "/" : opts.cwd;
+    const kimiStoreRoot = opts.sandbox
+      ? kimiSessionStoreDir(opts.sandbox.worktreePath)
+      : process.env.KIMI_CODE_HOME || join(homedir(), ".kimi-code");
+    // A fresh run's session id is only discoverable from what Kimi appends to the
+    // session index during the run; snapshot it just before spawn.
+    let freshIndexSnapshot: KimiIndexSnapshot | undefined;
     const tempPaths: string[] = [];
 
     let mcpConfigSource: string | undefined;
@@ -591,6 +694,10 @@ export class KimiProvider implements CodingProvider {
         opts.onChunk?.("");
       };
 
+      if (!opts.session?.id) {
+        freshIndexSnapshot = snapshotKimiSessionIndex(kimiStoreRoot);
+      }
+
       return runSubprocess({
         onSpawn: () => opts.onPromptLaunched?.(launchPrompt),
         command: spawnCommand,
@@ -652,12 +759,17 @@ export class KimiProvider implements CodingProvider {
           const baseOutput = responseText || rawOutput;
           let output = baseOutput;
           if (exitCode !== 0) {
-            const storeRoot = opts.sandbox
-              ? kimiSessionStoreDir(opts.sandbox.worktreePath)
-              : process.env.KIMI_CODE_HOME || join(homedir(), ".kimi-code");
             const terminalError =
               errorLine ??
-              readKimiFailureLogLine(storeRoot, sessionId ?? opts.session?.id, runStartedAt);
+              readKimiFailureLogLine(
+                kimiStoreRoot,
+                sessionId ??
+                  opts.session?.id ??
+                  (freshIndexSnapshot
+                    ? findFreshKimiSessionId(kimiStoreRoot, freshIndexSnapshot)
+                    : undefined),
+                runStartedAt
+              );
             if (terminalError) {
               const boundedError = clipFailureDiagnostic(
                 sanitizeFailureText(terminalError),

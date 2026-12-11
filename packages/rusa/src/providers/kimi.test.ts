@@ -1,6 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import EventEmitter from "node:events";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -1225,23 +1226,161 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
     });
   });
 
-  // Coverage boundary, not an edge case: Kimi 2.9.1 emits session.resume_hint only
-  // after a turn completes, so every fresh run (no prior -r id) that fails lands here.
-  it("a fresh session's failure (no prior -r id, no resume hint) gets no log fallback", async () => {
-    await withKimiHome(async (kimiHome) => {
-      const ts = new Date(Date.now() + 5_000).toISOString();
-      await writeKimiStore(kimiHome, kimiHome, {
-        [SESSION]: [failureLogLine(ts, "errorName=quota_exhausted statusCode=429")],
-      });
-      mockFailedRun(line({ role: "assistant", content: "No hint." }));
+  /**
+   * Append a session the way Kimi 2.9.1 creates one: its index entry (written at
+   * session creation, before the first turn) plus its session log.
+   */
+  function appendKimiSession(
+    storeRoot: string,
+    indexDirRoot: string,
+    id: string,
+    logLines: string[]
+  ): void {
+    const logDir = join(storeRoot, "sessions", "wd_1405", id, "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(join(logDir, "kimi-code.log"), `${logLines.join("\n")}\n`);
+    appendFileSync(
+      join(storeRoot, "session_index.jsonl"),
+      `${JSON.stringify({ sessionId: id, sessionDir: `${indexDirRoot}/sessions/wd_1405/${id}`, workDir: "/work" })}\n`
+    );
+  }
 
-      const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
-        prompt: "test",
-        cwd: "/tmp",
-        session: {},
+  /** A failed run whose spawn creates `sessions` in the store while it runs. */
+  function mockFailedRunCreating(
+    storeRoot: string,
+    indexDirRoot: string,
+    sessions: Record<string, string[]>,
+    stdout: string
+  ): void {
+    vi.mocked(spawn).mockImplementationOnce((() => {
+      for (const [id, logLines] of Object.entries(sessions)) {
+        appendKimiSession(storeRoot, indexDirRoot, id, logLines);
+      }
+      return makeMockChild({
+        stdout,
+        stderr: "Prompt turn ended with reason: failed\n",
+        exitCode: 1,
+      }) as unknown as ChildProcessWithoutNullStreams;
+    }) as unknown as typeof spawn);
+  }
+
+  // Kimi 2.9.1 emits session.resume_hint only after a turn completes, so a failed
+  // fresh run (no prior -r id) has no session id in its output. Field values follow
+  // the #1405 19:09 UTC fresh-session failure as described on PR #1407
+  // (errorName=quota_exhausted, statusCode=429); the line layout stays source-derived.
+  describe("fresh session (no prior -r id, no resume hint)", () => {
+    it("carries the refusal from the session the run created, not a concurrent session's", async () => {
+      const { failureDiagnostic } = await import("../actor/failure-sink.js");
+      await withKimiHome(async (kimiHome) => {
+        const ts = new Date(Date.now() + 5_000).toISOString();
+        // A concurrent, already-existing session refuses inside the same window.
+        await writeKimiStore(kimiHome, kimiHome, {
+          session_concurrent: [failureLogLine(ts, "errorName=concurrent_refusal statusCode=503")],
+        });
+        mockFailedRunCreating(
+          kimiHome,
+          kimiHome,
+          { [SESSION]: [failureLogLine(ts, "errorName=quota_exhausted statusCode=429")] },
+          line({ role: "assistant", content: "No hint." })
+        );
+
+        const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+          prompt: "test",
+          cwd: "/tmp",
+          session: {},
+        });
+        expect(result.success).toBe(false);
+        expect(result.output).toBe("No hint.\n\n[terminal error: quota_exhausted (429)]");
+        expect(failureDiagnostic(result)).toContain("quota_exhausted (429)");
+        expect(result.output).not.toContain("concurrent_refusal");
       });
-      expect(result.success).toBe(false);
-      expect(result.output).toBe("No hint.");
+    });
+
+    it("carries the refusal for a sandboxed fresh run through the persisted store", async () => {
+      const worktree = mkdtempSync(join(tmpdir(), "kimi-sandbox-1405-fresh-"));
+      const storeRoot = kimiSessionStoreDir(worktree);
+      try {
+        const ts = new Date(Date.now() + 5_000).toISOString();
+        await writeKimiStore(storeRoot, "/tmp/kimi-home", {
+          session_earlier: [failureLogLine(ts, "errorName=earlier_session_error statusCode=500")],
+        });
+        mockFailedRunCreating(
+          storeRoot,
+          "/tmp/kimi-home",
+          { [SESSION]: [failureLogLine(ts, "errorName=quota_exhausted statusCode=429")] },
+          line({ role: "assistant", content: "Sandboxed fresh." })
+        );
+
+        const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+          prompt: "test",
+          cwd: worktree,
+          session: {},
+          sandbox: { worktreePath: worktree },
+        });
+        expect(result.output).toBe("Sandboxed fresh.\n\n[terminal error: quota_exhausted (429)]");
+      } finally {
+        rmSync(worktree, { recursive: true, force: true });
+        rmSync(storeRoot, { recursive: true, force: true });
+      }
+    });
+
+    it("attributes nothing when a concurrent fresh session is created during the run", async () => {
+      await withKimiHome(async (kimiHome) => {
+        const ts = new Date(Date.now() + 5_000).toISOString();
+        await writeKimiStore(kimiHome, kimiHome, {});
+        mockFailedRunCreating(
+          kimiHome,
+          kimiHome,
+          {
+            [SESSION]: [failureLogLine(ts, "errorName=quota_exhausted statusCode=429")],
+            session_concurrent: [failureLogLine(ts, "errorName=concurrent_refusal statusCode=503")],
+          },
+          line({ role: "assistant", content: "No hint." })
+        );
+
+        const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+          prompt: "test",
+          cwd: "/tmp",
+          session: {},
+        });
+        expect(result.output).toBe("No hint.");
+      });
+    });
+
+    it("attributes nothing when no session entry was appended or the index was replaced", async () => {
+      const { renameSync } = await import("node:fs");
+      await withKimiHome(async (kimiHome) => {
+        const ts = new Date(Date.now() + 5_000).toISOString();
+        // Pre-existing session only: nothing appended during the run.
+        await writeKimiStore(kimiHome, kimiHome, {
+          [SESSION]: [failureLogLine(ts, "errorName=quota_exhausted statusCode=429")],
+        });
+        mockFailedRun(line({ role: "assistant", content: "No hint." }));
+        const run = () =>
+          new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+            prompt: "test",
+            cwd: "/tmp",
+            session: {},
+          });
+        expect((await run()).output).toBe("No hint.");
+
+        // Index swapped for a different file during the run: the snapshot offset no
+        // longer identifies what this run appended.
+        vi.mocked(spawn).mockImplementationOnce((() => {
+          const indexPath = join(kimiHome, "session_index.jsonl");
+          const replacement = `${indexPath}.new`;
+          writeFileSync(replacement, readFileSync(indexPath));
+          renameSync(replacement, indexPath);
+          appendKimiSession(kimiHome, kimiHome, "session_after_swap", [
+            failureLogLine(ts, "errorName=swapped_index_error statusCode=500"),
+          ]);
+          return makeMockChild({
+            stdout: line({ role: "assistant", content: "No hint." }),
+            exitCode: 1,
+          }) as unknown as ChildProcessWithoutNullStreams;
+        }) as unknown as typeof spawn);
+        expect((await run()).output).toBe("No hint.");
+      });
     });
   });
 
