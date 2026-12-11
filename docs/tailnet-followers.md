@@ -333,7 +333,7 @@ Follower nodes report their active git `commitSha`, process generation, and
 
 ### Build and deploy trigger semantics
 
-Follower updates can be triggered via three paths:
+Follower updates can be triggered via four paths:
 1. **FollowerHub Gateway API** (authenticated via enrollment bearer token):
    - `POST /followers/:id/update` - triggers update for a single follower with optional `{ targetSha, branch }`.
    - `GET /followers/:id/update` - queries the last known update status of a follower.
@@ -343,7 +343,9 @@ Follower updates can be triggered via three paths:
    - `POST /api/mesh/followers/:id/update`
    - `GET /api/mesh/followers/:id/update`
    - `POST /api/mesh/followers/update-all`
-3. **Automatic leader-update trigger & reconciliation**:
+3. **Update MCP tool** (requires the `update` capability):
+   - `update_follower` (`follower_id`) - retries an update for one named follower whose automatic update previously failed for the active trigger's `targetSha` and `branch` (the release the leader is running), using the same `FollowerHub.updateFollower` path as the operator route. Refuses unless the reconciler has a recorded failure (`hasFailed`) for that follower against the active trigger, or while a leader maintenance shutdown is pending.
+4. **Automatic leader-update trigger & reconciliation**:
    - When the leader self-updates via the `update` tool, `executeUpdate` persists an active `FollowerUpdateTrigger` to `<mcHome>/data/follower-update-trigger.json` *after* the update is committed and drained, immediately before the restart exit. A failed or timed-out leader update never writes a trigger — and neither does one that fails after a green build, since that path rolls the checkout back to the old SHA and no trigger may name a revision the leader reverted.
    - The document is schema-versioned. A trigger file that is unparseable or of an unrecognised shape is reported through the application logger as invalid — distinctly from "no active trigger" — and never prevents the leader from starting.
    - **The replacement leader must survive its own boot before it moves anyone else.** Reconciliation is armed only once startup completes and the mesh is live, not when the follower gateway binds its socket. A leader that comes up far enough to open a port and then dies therefore dispatches nothing. This is the automated form of the operator-verification step that previously guarded the same risk: the leader demonstrating it can run the revision is what authorises propagating it. Followers that connect before arming are reconciled at arming, not dropped.

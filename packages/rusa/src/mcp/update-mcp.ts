@@ -1,5 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { TriggerLoadResult } from "../remote-instances/follower-update-trigger-store.js";
+import type { FollowerUpdateStatus } from "../remote-instances/protocol.js";
 import type { MaintenanceShutdownCoordinator } from "../update/maintenance-shutdown.js";
 import {
   executeUpdate,
@@ -13,6 +15,15 @@ import { createMcpServer } from "./strict-server.js";
 
 export const UPDATE_MCP_NAME = "update";
 
+export interface FollowerUpdateDeps {
+  readTrigger: () => TriggerLoadResult;
+  hasFailed: (followerId: string, targetSha: string) => boolean;
+  updateFollower: (
+    followerId: string,
+    options: { targetSha: string; branch: string }
+  ) => FollowerUpdateStatus;
+}
+
 export interface UpdateToolDeps {
   plan: UpdatePlan;
   deps: UpdateDeps;
@@ -24,6 +35,8 @@ export interface UpdateToolDeps {
   hasCapability: (actorId: string, capability: string) => boolean;
   /** Shared maintenance shutdown coordinator (#1225). */
   maintenanceShutdown: MaintenanceShutdownCoordinator;
+  /** Optional follower update seam (#1389). Absent when follower gateway is not enabled. */
+  followerUpdate?: FollowerUpdateDeps;
 }
 
 export interface UpdateToolOutcome {
@@ -33,6 +46,11 @@ export interface UpdateToolOutcome {
 }
 
 export interface ShutdownToolOutcome {
+  ok: boolean;
+  message: string;
+}
+
+export interface UpdateFollowerToolOutcome {
   ok: boolean;
   message: string;
 }
@@ -134,10 +152,90 @@ export function runCancelShutdownTool(
 }
 
 /**
+ * Retry an update for one named follower that previously failed for the active
+ * trigger's target SHA and branch (#1389).
+ *
+ * Grant-gated identically to `update`: only holders of the `update` capability
+ * may invoke it. Refuses while a leader maintenance shutdown is pending or when
+ * the follower has no recorded failure for the active trigger.
+ */
+export function runUpdateFollowerTool(
+  toolDeps: UpdateToolDeps,
+  selfId: string,
+  followerId: string
+): UpdateFollowerToolOutcome {
+  if (!toolDeps.hasCapability(selfId, UPDATE_MCP_NAME)) {
+    return {
+      ok: false,
+      message: `'update_follower' requires the '${UPDATE_MCP_NAME}' capability — refusing to run it for '${selfId}'.`,
+    };
+  }
+  if (toolDeps.maintenanceShutdown.isPending()) {
+    return {
+      ok: false,
+      message: "A maintenance shutdown is currently in progress — refusing follower update retry.",
+    };
+  }
+  const normalizedFollowerId = followerId.trim();
+  if (!normalizedFollowerId) {
+    return {
+      ok: false,
+      message: "follower_id must be a non-empty string.",
+    };
+  }
+  if (!toolDeps.followerUpdate) {
+    return {
+      ok: false,
+      message: "Follower gateway is not enabled on this leader.",
+    };
+  }
+  const triggerLoad = toolDeps.followerUpdate.readTrigger();
+  if (triggerLoad.kind === "absent") {
+    return {
+      ok: false,
+      message: "No active follower update trigger — nothing to retry.",
+    };
+  }
+  if (triggerLoad.kind === "invalid") {
+    return {
+      ok: false,
+      message: `Follower update trigger is invalid: ${triggerLoad.reason}`,
+    };
+  }
+  const { trigger } = triggerLoad;
+  if (!toolDeps.followerUpdate.hasFailed(normalizedFollowerId, trigger.targetSha)) {
+    return {
+      ok: false,
+      message: `Follower '${normalizedFollowerId}' has no recorded failure for active target ${shortSha(trigger.targetSha)} — refusing to retry.`,
+    };
+  }
+  try {
+    const updateStatus = toolDeps.followerUpdate.updateFollower(normalizedFollowerId, {
+      targetSha: trigger.targetSha,
+      branch: trigger.branch,
+    });
+    return {
+      ok: true,
+      message: JSON.stringify(
+        { ok: true, followerId: normalizedFollowerId, updateStatus },
+        null,
+        2
+      ),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
  * In-process MCP server exposing host maintenance operations:
  * - `update`: pull, build, drain, and restart (existing)
  * - `shutdown`: graceful drain and shutdown for maintenance without pulling/rebuilding (#1225)
  * - `cancel_shutdown`: cancel a pending graceful shutdown request (#1225)
+ * - `update_follower`: retry a failed update for one named follower at the active trigger (#1389)
  *
  * **One instance per granted actor**, with `selfId` baked into the endpoint
  * (like every mesh endpoint), so "who is acting" is unspoofable.
@@ -215,6 +313,26 @@ export function createUpdateMcpServer(toolDeps: UpdateToolDeps, selfId: string):
     async (args) => {
       try {
         const outcome = runCancelShutdownTool(toolDeps, selfId, args.reason);
+        return outcome.ok ? toolOk(outcome.message) : toolError(outcome.message);
+      } catch (err) {
+        return toolError(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "update_follower",
+    {
+      title: "Retry update for a failed follower",
+      description:
+        "Retry an update for one named follower whose automatic update previously failed for the active leader update trigger's target SHA and branch. Refuses unless the reconciler has a recorded failure for that follower against the active trigger. Uses the same path as the operator follower-update route (drain, single-flight, and status reporting). Requires the 'update' capability.",
+      inputSchema: {
+        follower_id: z.string().min(1).describe("ID of the connected follower to retry"),
+      },
+    },
+    async (args) => {
+      try {
+        const outcome = runUpdateFollowerTool(toolDeps, selfId, args.follower_id);
         return outcome.ok ? toolOk(outcome.message) : toolError(outcome.message);
       } catch (err) {
         return toolError(err);
