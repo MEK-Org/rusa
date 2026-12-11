@@ -1011,4 +1011,167 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
     expect(result.success).toBe(true);
     expect(result.output).toBe("Recovered cleanly.");
   });
+
+  it("carries type:'error' stream lines on non-zero exit", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+    const stdout = line({
+      type: "error",
+      code: "session_occupied",
+      message: "Session is currently in use by another process",
+    });
+    vi.mocked(spawn).mockReturnValue(
+      makeMockChild({
+        stdout,
+        stderr: "Prompt turn ended with reason: failed\n",
+        exitCode: 1,
+      }) as unknown as ChildProcessWithoutNullStreams
+    );
+
+    const result = await provider.run({ prompt: "test", cwd: "/tmp" });
+    expect(result.success).toBe(false);
+    const diagnostic = failureDiagnostic(result);
+    expect(diagnostic).toContain("session_occupied");
+    expect(diagnostic).toContain("Session is currently in use");
+  });
+
+  it("clears a recovered retry errorLine on subsequent assistant progress so a later non-retryable log failure is reported", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    const kimiHome = mkdtempSync(join(tmpdir(), "kimi-log-1405-recovered-"));
+    const prevKimiHome = process.env.KIMI_CODE_HOME;
+    try {
+      const logDir = join(kimiHome, "logs");
+      mkdirSync(logDir, { recursive: true });
+      const currentTs = new Date(Date.now() + 5_000).toISOString();
+      writeFileSync(
+        join(logDir, "kimi-code.log"),
+        `${currentTs} WARN  llm request failed errorName=quota_exhausted statusCode=429 message="weekly limit reached"\n`
+      );
+      process.env.KIMI_CODE_HOME = kimiHome;
+
+      const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+      const stdout =
+        line({
+          role: "meta",
+          type: "turn.step.retrying",
+          failed_attempt: 1,
+          next_attempt: 2,
+          max_attempts: 3,
+          delay_ms: 1000,
+          error_name: "transient_502",
+          error_message: "Bad Gateway",
+          status_code: 502,
+        }) + line({ role: "assistant", content: "Recovered and continued working." });
+      vi.mocked(spawn).mockReturnValue(
+        makeMockChild({
+          stdout,
+          stderr: "Prompt turn ended with reason: failed\n",
+          exitCode: 1,
+        }) as unknown as ChildProcessWithoutNullStreams
+      );
+
+      const result = await provider.run({ prompt: "test", cwd: "/tmp" });
+      expect(result.success).toBe(false);
+      const diagnostic = failureDiagnostic(result);
+      expect(diagnostic).toContain("quota_exhausted");
+      expect(diagnostic).not.toContain("transient_502");
+    } finally {
+      if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
+      else process.env.KIMI_CODE_HOME = prevKimiHome;
+      rmSync(kimiHome, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the sandboxed session log scoped to sessionId without consulting globalLog", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    const { kimiSessionStoreDir } = await import("./sandbox.js");
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    const worktree = mkdtempSync(join(tmpdir(), "kimi-sandbox-1405-"));
+    const storeRoot = kimiSessionStoreDir(worktree);
+    try {
+      const sessionId = "session_1405-sandbox-target";
+      const targetLogDir = join(storeRoot, "sessions", "wd_hash", sessionId, "logs");
+      const otherLogDir = join(storeRoot, "sessions", "wd_hash", "session_other", "logs");
+      const globalLogDir = join(storeRoot, "logs");
+      mkdirSync(targetLogDir, { recursive: true });
+      mkdirSync(otherLogDir, { recursive: true });
+      mkdirSync(globalLogDir, { recursive: true });
+
+      const tsTarget = new Date(Date.now() + 2_000).toISOString();
+      const tsLater = new Date(Date.now() + 5_000).toISOString();
+      writeFileSync(
+        join(targetLogDir, "kimi-code.log"),
+        `${tsTarget} WARN  llm request failed errorName=target_session_quota statusCode=429\n`
+      );
+      writeFileSync(
+        join(otherLogDir, "kimi-code.log"),
+        `${tsLater} WARN  llm request failed errorName=other_session_error statusCode=500\n`
+      );
+      writeFileSync(
+        join(globalLogDir, "kimi-code.log"),
+        `${tsLater} WARN  llm request failed errorName=global_log_error statusCode=503\n`
+      );
+
+      const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+      const stdout =
+        line({ role: "assistant", content: "Sandboxed progress." }) +
+        line({ role: "meta", type: "session.resume_hint", session_id: sessionId });
+      vi.mocked(spawn).mockReturnValue(
+        makeMockChild({
+          stdout,
+          stderr: "Prompt turn ended with reason: failed\n",
+          exitCode: 1,
+        }) as unknown as ChildProcessWithoutNullStreams
+      );
+
+      const result = await provider.run({
+        prompt: "test",
+        cwd: worktree,
+        sandbox: { worktreePath: worktree },
+      });
+      expect(result.success).toBe(false);
+      const diagnostic = failureDiagnostic(result);
+      expect(diagnostic).toContain("target_session_quota");
+      expect(diagnostic).not.toContain("other_session_error");
+      expect(diagnostic).not.toContain("global_log_error");
+    } finally {
+      rmSync(worktree, { recursive: true, force: true });
+      rmSync(storeRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds and sanitizes long terminal errors so key fields survive failureDiagnostic clipping", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    const provider = new KimiProvider("kimi", { cliCommand: "kimi" });
+    const stdout =
+      line({ role: "assistant", content: "Progress: ".padEnd(500, "p") }) +
+      line({
+        role: "meta",
+        type: "turn.step.retrying",
+        error_name: "quota_exhausted",
+        status_code: 429,
+        error_message: `Weekly limit reached ${"x".repeat(600)}`,
+      });
+    vi.mocked(spawn).mockReturnValue(
+      makeMockChild({
+        stdout,
+        stderr: "Prompt turn ended with reason: failed\n",
+        exitCode: 1,
+      }) as unknown as ChildProcessWithoutNullStreams
+    );
+
+    const result = await provider.run({ prompt: "test", cwd: "/tmp" });
+    expect(result.success).toBe(false);
+    const diagnostic = failureDiagnostic(result);
+    expect(diagnostic).toContain("quota_exhausted");
+    expect(diagnostic).toContain("status=429");
+    expect(result.output).not.toContain("x".repeat(400));
+  });
 });

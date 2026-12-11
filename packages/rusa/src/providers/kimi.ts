@@ -2,16 +2,22 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { clipFailureDiagnostic, sanitizeFailureText } from "../actor/failure-sink.js";
 import type { ProviderConfig } from "../config/types.js";
 import {
   formatExecutingNotice,
@@ -35,6 +41,9 @@ import {
 import type { CodingProvider, McpServerSpec, RunOptions, RunResult } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
+const KIMI_TERMINAL_REASON_BUDGET = 300;
+const KIMI_LOG_TAIL_BYTES = 64 * 1024;
+const KIMI_LOG_MTIME_SLACK_MS = 1000;
 
 /**
  * Kimi coding CLI provider — targets kimi-code 0.22.1 interface.
@@ -97,8 +106,14 @@ function parseStreamJson(raw: string): ParsedStreamJson {
     }
     if (typeof obj !== "object" || obj === null) continue;
     const record = obj as Record<string, unknown>;
-    if (record.role === "assistant" && typeof record.content === "string") {
-      responseText = record.content as string;
+    if (record.role === "assistant") {
+      if (typeof record.content === "string") {
+        responseText = record.content as string;
+      }
+      // Subsequent assistant progress means any prior retry recovered.
+      errorLine = undefined;
+    } else if (record.role === "tool") {
+      errorLine = undefined;
     } else if (
       record.role === "meta" &&
       record.type === "session.resume_hint" &&
@@ -124,19 +139,30 @@ function parseStreamJson(raw: string): ParsedStreamJson {
   return { responseText, sessionId, errorLine };
 }
 
-function collectKimiLogFiles(dir: string, sessionId: string | undefined, out: string[]): void {
+function collectKimiLogFiles(
+  dir: string,
+  sessionId: string | undefined,
+  minMtimeMs: number,
+  out: string[]
+): void {
   if (!existsSync(dir)) return;
   try {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        collectKimiLogFiles(full, sessionId, out);
+        collectKimiLogFiles(full, sessionId, minMtimeMs, out);
       } else if (
         entry.isFile() &&
         entry.name === "kimi-code.log" &&
         (!sessionId || full.includes(sessionId))
       ) {
-        out.push(full);
+        try {
+          if (statSync(full).mtimeMs >= minMtimeMs) {
+            out.push(full);
+          }
+        } catch {
+          // File disappeared between readdir and stat — skip
+        }
       }
     }
   } catch {
@@ -144,11 +170,27 @@ function collectKimiLogFiles(dir: string, sessionId: string | undefined, out: st
   }
 }
 
+function readTailUtf8(filePath: string, maxBytes: number): string {
+  const fd = openSync(filePath, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - maxBytes);
+    const length = size - start;
+    if (length <= 0) return "";
+    const buf = Buffer.allocUnsafe(length);
+    const bytesRead = readSync(fd, buf, 0, length, start);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Fallback for failed Kimi runs where stream-json stdout carried no error line
  * (e.g. non-retryable request failures that Kimi logs via `logRequestFailure`
- * without dispatching `turn.step.retrying`). Reads only lines timestamped at or
- * after `runStartedAt` and returns the last `llm request failed` line verbatim.
+ * without dispatching `turn.step.retrying`). Reads only bounded tails of log
+ * files modified since `runStartedAt`, filters to lines timestamped at or
+ * after `runStartedAt`, and returns the last `llm request failed` line verbatim.
  */
 function readKimiFailureLogLine(
   storeRoot: string,
@@ -157,21 +199,30 @@ function readKimiFailureLogLine(
 ): string | undefined {
   const startMs = Date.parse(runStartedAt);
   if (!Number.isFinite(startMs)) return undefined;
+  const minMtimeMs = startMs - KIMI_LOG_MTIME_SLACK_MS;
 
   const candidates: string[] = [];
-  collectKimiLogFiles(join(storeRoot, "sessions"), sessionId, candidates);
+  collectKimiLogFiles(join(storeRoot, "sessions"), sessionId, minMtimeMs, candidates);
   if (candidates.length === 0 && sessionId) {
-    collectKimiLogFiles(join(storeRoot, "sessions"), undefined, candidates);
+    collectKimiLogFiles(join(storeRoot, "sessions"), undefined, minMtimeMs, candidates);
   }
-  const globalLog = join(storeRoot, "logs", "kimi-code.log");
-  if (existsSync(globalLog)) candidates.push(globalLog);
+  if (candidates.length === 0) {
+    const globalLog = join(storeRoot, "logs", "kimi-code.log");
+    try {
+      if (existsSync(globalLog) && statSync(globalLog).mtimeMs >= minMtimeMs) {
+        candidates.push(globalLog);
+      }
+    } catch {
+      // Ignore unreadable global log
+    }
+  }
 
   let latestTs = -1;
   let latestLine: string | undefined;
   for (const logPath of candidates) {
     let text: string;
     try {
-      text = readFileSync(logPath, "utf8");
+      text = readTailUtf8(logPath, KIMI_LOG_TAIL_BYTES);
     } catch {
       continue;
     }
@@ -482,9 +533,15 @@ export class KimiProvider implements CodingProvider {
               errorLine ??
               readKimiFailureLogLine(storeRoot, sessionId ?? opts.session?.id, runStartedAt);
             if (terminalError) {
-              output = baseOutput
-                ? `${baseOutput}\n\n[terminal error: ${terminalError}]`
-                : `[terminal error: ${terminalError}]`;
+              const boundedError = clipFailureDiagnostic(
+                sanitizeFailureText(terminalError),
+                KIMI_TERMINAL_REASON_BUDGET
+              );
+              if (boundedError) {
+                output = baseOutput
+                  ? `${baseOutput}\n\n[terminal error: ${boundedError}]`
+                  : `[terminal error: ${boundedError}]`;
+              }
             }
           }
           return withTokenUsage({
