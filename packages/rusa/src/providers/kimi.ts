@@ -216,9 +216,13 @@ function resolveKimiSessionLogPath(storeRoot: string, sessionId: string): string
  * Parse the `key=value` pairs Kimi's file-log formatter renders (2.9.1
  * `formatPair`): a key is `[\w.-]+` or a quoted string, and a value is either a
  * bare token without whitespace, `=`, `"` or `\`, or a double-quoted string with
- * `\\`, `\"` and `\n` escapes. Returns undefined on any token it cannot parse.
+ * `\\`, `\"` and `\n` escapes. Stops at the first token it cannot parse and
+ * returns the pairs parsed before it: Kimi clips an entry over 4096 bytes and
+ * appends `\ntruncated`, so an oversized line ends inside an unclosed quoted value
+ * (usually the trailing `diagnostics`) while the leading fields are intact. The
+ * caller's allowlist still decides what is forwarded.
  */
-function parseKimiLogPairs(text: string): Map<string, string> | undefined {
+function parseKimiLogPairs(text: string): Map<string, string> {
   const pairs = new Map<string, string>();
   let i = 0;
   const readQuoted = (): string | undefined => {
@@ -252,11 +256,11 @@ function parseKimiLogPairs(text: string): Map<string, string> | undefined {
     while (text[i] === " ") i++;
     if (i >= text.length) break;
     const key = text[i] === '"' ? readQuoted() : readBare(/[=\s]/);
-    if (key === undefined || key.length === 0 || text[i] !== "=") return undefined;
+    if (key === undefined || key.length === 0 || text[i] !== "=") break;
     i++;
     const value = text[i] === '"' ? readQuoted() : readBare(/\s/);
-    if (value === undefined) return undefined;
-    if (i < text.length && text[i] !== " ") return undefined;
+    if (value === undefined) break;
+    if (i < text.length && text[i] !== " ") break;
     pairs.set(key, value);
   }
   return pairs;
@@ -293,8 +297,17 @@ function renderKimiRequestFailure(pairs: Map<string, string>): string | undefine
  * failed run's own session log (resolved by exact session-index match), skips a
  * log untouched since the run started, keeps only terminal-failure lines
  * timestamped at or after `runStartedAt`, and returns the latest one's allowlisted
- * fields. Any miss — no session id, no index match, no log, or a line that does not
- * parse — returns undefined so the existing diagnostic stays unchanged.
+ * fields. Any miss — no session id, no index match, no log, or a line without an
+ * `errorName` — returns undefined so the existing diagnostic stays unchanged.
+ *
+ * Coverage boundary: Kimi 2.9.1 writes `session.resume_hint` only after a turn
+ * completes (a failed turn throws first), so on a failed run the stream-side
+ * session id is always undefined and only `opts.session.id` reaches this lookup.
+ * The fallback therefore covers resumed runs only; a failure on a fresh session
+ * (no prior `-r` id) keeps the bare diagnostic. The session index is read through
+ * a bounded tail and entries are appended only at session creation, so in a shared
+ * unsandboxed home a long-lived session's entry can fall outside the tail; that
+ * also returns undefined.
  */
 function readKimiFailureLogLine(
   storeRoot: string,
@@ -323,7 +336,7 @@ function readKimiFailureLogLine(
     const lineMs = Date.parse(match[1] as string);
     if (!Number.isFinite(lineMs) || lineMs < startMs || lineMs < latestMs) continue;
     const pairs = parseKimiLogPairs(match[2] as string);
-    const rendered = pairs && renderKimiRequestFailure(pairs);
+    const rendered = renderKimiRequestFailure(pairs);
     if (!rendered) continue;
     latestMs = lineMs;
     latest = rendered;

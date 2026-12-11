@@ -1076,13 +1076,12 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
           ),
         ],
       });
-      mockFailedRun(
-        line({ role: "assistant", content: "Working on tests." }) + resumeHint(SESSION)
-      );
+      mockFailedRun(line({ role: "assistant", content: "Working on tests." }));
 
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: "/tmp",
+        session: { id: SESSION },
       });
       expect(result.success).toBe(false);
       expect(result.output).toContain("Working on tests.");
@@ -1107,11 +1106,12 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
         },
         [failureLogLine(ts, "errorName=global_log_error statusCode=503")]
       );
-      mockFailedRun(line({ role: "assistant", content: "Still working." }) + resumeHint(SESSION));
+      mockFailedRun(line({ role: "assistant", content: "Still working." }));
 
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: "/tmp",
+        session: { id: SESSION },
       });
       expect(result.success).toBe(false);
       expect(result.output).toBe("Still working.");
@@ -1122,7 +1122,9 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
     });
   });
 
-  it("returns no log line when the failed run reported no session id", async () => {
+  // Coverage boundary, not an edge case: Kimi 2.9.1 emits session.resume_hint only
+  // after a turn completes, so every fresh run (no prior -r id) that fails lands here.
+  it("a fresh session's failure (no prior -r id, no resume hint) gets no log fallback", async () => {
     await withKimiHome(async (kimiHome) => {
       const ts = new Date(Date.now() + 5_000).toISOString();
       await writeKimiStore(kimiHome, kimiHome, {
@@ -1133,9 +1135,59 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: "/tmp",
+        session: {},
       });
       expect(result.success).toBe(false);
       expect(result.output).toBe("No hint.");
+    });
+  });
+
+  // Defensive: Kimi 2.9.1 never sends a resume hint on a failed turn, but if a later
+  // version does, the stream-reported id takes precedence over the requested one.
+  it("prefers a stream-reported session id over the requested one when both are present", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    await withKimiHome(async (kimiHome) => {
+      const ts = new Date(Date.now() + 5_000).toISOString();
+      await writeKimiStore(kimiHome, kimiHome, {
+        [SESSION]: [failureLogLine(ts, "errorName=stream_session_quota statusCode=429")],
+        session_requested: [failureLogLine(ts, "errorName=requested_session_error statusCode=500")],
+      });
+      mockFailedRun(line({ role: "assistant", content: "Progress." }) + resumeHint(SESSION));
+
+      const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+        prompt: "test",
+        cwd: "/tmp",
+        session: { id: "session_requested" },
+      });
+      const diagnostic = failureDiagnostic(result);
+      expect(diagnostic).toContain("stream_session_quota (429)");
+      expect(diagnostic).not.toContain("requested_session_error");
+    });
+  });
+
+  it("keeps the leading fields of a log entry Kimi clipped inside a trailing quoted value", async () => {
+    const { failureDiagnostic } = await import("../actor/failure-sink.js");
+    await withKimiHome(async (kimiHome) => {
+      const ts = new Date(Date.now() + 5_000).toISOString();
+      await writeKimiStore(kimiHome, kimiHome, {
+        [SESSION]: [
+          failureLogLine(
+            ts,
+            `model=k2 errorName=quota_exhausted errorMessage="weekly limit reached" statusCode=429 diagnostics="{\\"requestId\\":\\"${"x".repeat(200)}`
+          ),
+          "truncated",
+        ],
+      });
+      mockFailedRun(line({ role: "assistant", content: "Progress." }));
+
+      const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+        prompt: "test",
+        cwd: "/tmp",
+        session: { id: SESSION },
+      });
+      const diagnostic = failureDiagnostic(result);
+      expect(diagnostic).toContain("quota_exhausted (429): weekly limit reached");
+      expect(result.output).not.toContain("requestId");
     });
   });
 
@@ -1159,11 +1211,12 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
           ),
         ],
       });
-      mockFailedRun(line({ role: "assistant", content: "Progress." }) + resumeHint(SESSION));
+      mockFailedRun(line({ role: "assistant", content: "Progress." }));
 
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: "/tmp",
+        session: { id: SESSION },
       });
       const diagnostic = failureDiagnostic(result);
       expect(diagnostic).toContain("quota_exhausted (429): Weekly quota exhausted");
@@ -1194,11 +1247,12 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
           failureLogLine(t3, "kind=quota_exhausted attempts=3"),
         ],
       });
-      mockFailedRun(line({ role: "assistant", content: "Progress." }) + resumeHint(SESSION));
+      mockFailedRun(line({ role: "assistant", content: "Progress." }));
 
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: "/tmp",
+        session: { id: SESSION },
       });
       const diagnostic = failureDiagnostic(result);
       expect(diagnostic).toContain("terminal_quota (429)");
@@ -1230,14 +1284,13 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
           error_name: "transient_502",
           error_message: "Bad Gateway",
           status_code: 502,
-        }) +
-          line({ role: "assistant", content: "Recovered and continued working." }) +
-          resumeHint(SESSION)
+        }) + line({ role: "assistant", content: "Recovered and continued working." })
       );
 
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: "/tmp",
+        session: { id: SESSION },
       });
       expect(result.success).toBe(false);
       const diagnostic = failureDiagnostic(result);
@@ -1266,13 +1319,12 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
         },
         [failureLogLine(ts, "errorName=global_log_error statusCode=503")]
       );
-      mockFailedRun(
-        line({ role: "assistant", content: "Sandboxed progress." }) + resumeHint(SESSION)
-      );
+      mockFailedRun(line({ role: "assistant", content: "Sandboxed progress." }));
 
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: worktree,
+        session: { id: SESSION },
         sandbox: { worktreePath: worktree },
       });
       expect(result.success).toBe(false);
@@ -1301,11 +1353,12 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
         join(kimiHome, "session_index.jsonl"),
         `${JSON.stringify({ sessionId: SESSION, sessionDir: `${kimiHome}/sessions/../outside/${SESSION}` })}\n`
       );
-      mockFailedRun(line({ role: "assistant", content: "Progress." }) + resumeHint(SESSION));
+      mockFailedRun(line({ role: "assistant", content: "Progress." }));
 
       const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
         prompt: "test",
         cwd: "/tmp",
+        session: { id: SESSION },
       });
       expect(result.output).toBe("Progress.");
     });
