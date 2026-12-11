@@ -76,7 +76,6 @@ import {
   type FailureSinkDeps,
   formatProviderLabel,
   routeRunFailure,
-  routeSpawnFailure,
 } from "../actor/failure-sink.js";
 import { GracefulShutdown } from "../actor/graceful-shutdown.js";
 import {
@@ -291,8 +290,10 @@ import {
   fillModelConfigFromCurrent,
   resolveModelClasses,
   validateModelConfigPool,
+  validateModelConfigPoolWithWarnings,
 } from "../providers/model-config.js";
 import { refreshConfiguredProviderModelCatalogs } from "../providers/model-scrape.js";
+import { validateProviderSelection } from "../providers/provider-selection.js";
 import {
   providerCapabilityName,
   providerThrottleKey,
@@ -3315,9 +3316,14 @@ async function composeStart(
       // here, before validation. Spawns arriving via root control retain their
       // original declaration so the mesh can derive class provenance directly,
       // and this call expands that declaration alongside every other spawn path.
-      return validateModelConfigPool(config, resolveModelClasses(modelClasses, req.modelConfig), {
-        portable: req.context?.type === "portable",
-      });
+      return validateModelConfigPoolWithWarnings(
+        config,
+        resolveModelClasses(modelClasses, req.modelConfig),
+        {
+          portable: req.context?.type === "portable",
+          allowPartial: true,
+        }
+      );
     },
     validateModel: (record, modelConfig) => {
       // Resolve before filling: fillModelConfigFromCurrent walks tuples, and a
@@ -3670,32 +3676,13 @@ async function composeStart(
       // resolves again the dispatch boundary hands it the real pool (#626). Report
       // it here so a restart surfaces the broken binding without waiting for a wake.
       mesh.reportModelClassFailure(id);
+      // Spawn-time pool validation runs before actor creation in `validateSpawn`.
+      // Existing actors are never retired at boot over model resolution (#1394):
+      // partial-bad pools run on resolvable entries, and all-bad pools fail at
+      // the next run through the standard failed-run report to the parent.
       const modelConfigPool: readonly RawProviderModelConfig[] =
         rec.modelConfig ??
         (rootBootModelConfig ? [rootBootModelConfig.modelConfig[0] as ProviderModelConfig] : []);
-      try {
-        for (const candidate of modelConfigPool) {
-          resolveProvider(config, candidate.provider, candidate.model, candidate.effort);
-        }
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        const errorMsg = `worker ${id} spawn failed: declared modelConfig [${describeModelConfigPool(modelConfigPool)}] could not be resolved: ${reason}`;
-        console.error(`[mesh] ${errorMsg}`);
-
-        teardownActorMcp(id);
-        actors.patch(id, { status: "retired" });
-
-        mesh.recordEvent({
-          kind: "run_end",
-          actorId: id,
-          success: false,
-          detail: "spawn failed",
-          body: errorMsg,
-        });
-
-        routeSpawnFailure(failureSink, id, rec.parentId, errorMsg);
-        throw new Error(errorMsg);
-      }
 
       try {
         const inboxUrl = mcpHttp.addServer(`${id}:${INBOX_MCP_NAME}`, () =>
@@ -3884,6 +3871,12 @@ async function composeStart(
           modelConfig: [...modelConfigPool],
           resolveProvider: (selected) =>
             resolveProvider(config, selected.provider, selected.model, selected.effort),
+          // Validation-only probe for the pre-gate resolvability filter
+          // (#1394): same catalog boundary as resolveProvider, without
+          // constructing a provider per pool entry per run.
+          validatePoolEntry: (entry) => {
+            validateProviderSelection(config, entry.provider, entry.model, entry.effort);
+          },
           mcpServers: workerMcp,
           prepareRunMcp: (runId) => prepareRunMcp(runId),
           // E2E preserves the external-driver transport for the harness's

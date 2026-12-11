@@ -627,7 +627,7 @@ interface ActorMeshBaseOptions {
    * id or durable record is created — bounds the pool, enforces portable-only
    * above length one, validates each tuple, and rejects duplicates.
    */
-  validateSpawn?: (req: SpawnRequest) => ProviderModelConfig[];
+  validateSpawn?: (req: SpawnRequest) => { modelConfig: ProviderModelConfig[]; warnings: string[] };
   /**
    * Placement gate, consulted for every spawn that names an
    * `executionTarget`. Fail-closed by omission: a runtime that cannot place
@@ -959,7 +959,10 @@ export class ActorMesh {
   readonly actors: ActorRepository;
   readonly principals?: PrincipalRepository;
   private readonly createActor: ActorFactory;
-  private readonly validateSpawn?: (req: SpawnRequest) => ProviderModelConfig[];
+  private readonly validateSpawn?: (req: SpawnRequest) => {
+    modelConfig: ProviderModelConfig[];
+    warnings: string[];
+  };
   private readonly supportsExecutionTarget?: (target: string) => boolean;
   private readonly validateModel?: (
     record: ActorRecord,
@@ -3553,11 +3556,23 @@ export class ActorMesh {
    * operations, and is consistent with {@link rehydrate}, which also never wakes.
    */
   spawn(req: SpawnRequest): string {
+    return this.spawnWithWarnings(req).id;
+  }
+
+  /**
+   * Like {@link spawn}, returning both the new actor id and any non-fatal
+   * per-entry model-config warnings surfaced by `validateSpawn` (#1394).
+   */
+  spawnWithWarnings(req: SpawnRequest): { id: string; warnings: string[] } {
     const charter = req.charter?.trim();
     if (!charter) throw new Error("charter is required");
     this.assertPlacementSupported(req.executionTarget);
     assertSpawnContextSupported(req);
-    const modelConfig = this.validateSpawn?.(req) ?? normalizeModelConfigList(req.modelConfig);
+    const validated = this.validateSpawn?.(req);
+    const modelConfig = validated
+      ? validated.modelConfig
+      : normalizeModelConfigList(req.modelConfig);
+    const warnings = validated ? validated.warnings : [];
     if (modelConfig.length === 0) {
       throw new Error("modelConfig must declare at least one provider/model entry");
     }
@@ -3643,7 +3658,7 @@ export class ActorMesh {
       // TODO: Consider extracting the human or controller principal and storing it in payload.requestedBy
       payload: JSON.stringify({ parentId }),
     });
-    return id;
+    return { id, warnings };
   }
 
   /**

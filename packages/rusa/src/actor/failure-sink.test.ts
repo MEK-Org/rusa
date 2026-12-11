@@ -15,7 +15,6 @@ import {
   formatProviderLabel,
   isUserCancelled,
   routeRunFailure,
-  routeSpawnFailure,
   sanitizeFailureText,
 } from "./failure-sink.js";
 
@@ -276,10 +275,7 @@ describe("routeRunFailure", () => {
       expect(toParent.map((n) => n.responsive)).toEqual([true]);
     });
 
-    it.each([
-      ["run", (deps: FailureSinkDeps) => routeRunFailure(deps, "w1", FAIL)],
-      ["spawn", (deps: FailureSinkDeps) => routeSpawnFailure(deps, "w1", "root", "bad pool")],
-    ] as const)("keeps a child's escalation when its %s-failure notice fails to deliver", async (_, route) => {
+    it("keeps a child's escalation when its run-failure notice fails to deliver", async () => {
       const now = { t: 0 };
       const { deps, toParent } = escalating(now);
       const deliver = deps.sendToParent;
@@ -291,9 +287,11 @@ describe("routeRunFailure", () => {
         }
         deliver(...args);
       };
-      await expect(async () => route(deps)).rejects.toThrow("inbox append failed");
+      await expect(async () => routeRunFailure(deps, "w1", FAIL)).rejects.toThrow(
+        "inbox append failed"
+      );
       now.t = 30_000;
-      await route(deps);
+      await routeRunFailure(deps, "w1", FAIL);
       expect(toParent.map((n) => n.responsive)).toEqual([true]);
     });
 
@@ -308,38 +306,6 @@ describe("routeRunFailure", () => {
       const { deps, toParent } = makeDeps({ w1: { id: "w1", parentId: "root" } });
       await routeRunFailure(deps, "w1", FAIL);
       expect(toParent.map((n) => n.responsive)).toEqual([false]);
-    });
-
-    it("wakes the parent responsively for a child's spawn failure", () => {
-      const { deps, toParent, toChat } = escalating({ t: 0 });
-      routeSpawnFailure(deps, "w1", "root", "worker w1 spawn failed: bad pool");
-      expect(toParent).toEqual([
-        {
-          toId: "root",
-          body: "[spawn failed] worker w1 spawn failed: bad pool",
-          fromId: "w1",
-          forensics: undefined,
-          responsive: true,
-        },
-      ]);
-      expect(toChat).toHaveLength(0);
-    });
-
-    it("shares one per-child budget between spawn and run failures", async () => {
-      const { deps, toParent } = escalating({ t: 0 });
-      // A spawn failure spends the budget a run failure then finds spent, and
-      // also honors it: a revived child can spawn-fail again inside the window.
-      routeSpawnFailure(deps, "w1", "root", "worker w1 spawn failed: bad pool");
-      await routeRunFailure(deps, "w1", FAIL);
-      routeSpawnFailure(deps, "w1", "root", "worker w1 spawn failed: bad pool");
-      expect(toParent.map((n) => n.responsive)).toEqual([true, false, false]);
-    });
-
-    it("posts a parentless spawn failure to the error chat", () => {
-      const { deps, toParent, toChat } = escalating({ t: 0 });
-      routeSpawnFailure(deps, "w1", null, "worker w1 spawn failed: bad pool");
-      expect(toParent).toHaveLength(0);
-      expect(toChat).toEqual(["⚠️ worker w1 spawn failed: bad pool"]);
     });
   });
 
