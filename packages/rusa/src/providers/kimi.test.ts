@@ -1228,68 +1228,34 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
 
   /**
    * Append a session the way Kimi 2.9.1 creates one: its index entry (written at
-   * session creation, before the first turn), its main-agent wire opening with the
-   * session metadata and a `turn.prompt` carrying the prompt verbatim (written when
-   * the turn begins, before the provider request), and its session log. Record
-   * shapes follow a local Kimi 2.9.1 run against a loopback stub (PR #1407).
-   * `prompt: null` models a session that never reached its first turn.
+   * session creation, before the first turn) and its session log.
    */
   function appendKimiSession(
     storeRoot: string,
     indexDirRoot: string,
     id: string,
-    logLines: string[],
-    prompt: string | null = "test"
+    logLines: string[]
   ): void {
     const sessionPath = join(storeRoot, "sessions", "wd_1405", id);
     mkdirSync(join(sessionPath, "logs"), { recursive: true });
     writeFileSync(join(sessionPath, "logs", "kimi-code.log"), `${logLines.join("\n")}\n`);
-    mkdirSync(join(sessionPath, "agents", "main"), { recursive: true });
-    const wire = [
-      { type: "metadata", protocol_version: "1.5", created_at: Date.now() },
-      { type: "profile.bind", agentId: "main", systemPrompt: "synthetic system prompt" },
-      ...(prompt === null
-        ? []
-        : [
-            {
-              type: "turn.prompt",
-              agentId: "main",
-              input: [{ type: "text", text: prompt }],
-              origin: { kind: "user" },
-              turnId: 0,
-              trigger: "normal",
-            },
-          ]),
-    ];
-    writeFileSync(
-      join(sessionPath, "agents", "main", "wire.jsonl"),
-      `${wire.map((r) => JSON.stringify(r)).join("\n")}\n`
-    );
     appendFileSync(
       join(storeRoot, "session_index.jsonl"),
       `${JSON.stringify({ sessionId: id, sessionDir: `${indexDirRoot}/sessions/wd_1405/${id}`, workDir: "/work" })}\n`
     );
   }
 
-  interface AppendedSession {
-    logLines: string[];
-    prompt?: string | null;
-  }
-
   /** A failed run whose spawn creates `sessions` in the store while it runs. */
   function mockFailedRunCreating(
     storeRoot: string,
     indexDirRoot: string,
-    sessions: Record<string, string[] | AppendedSession>,
+    sessions: Record<string, string[]>,
     stdout: string,
     afterAppend?: () => void
   ): void {
     vi.mocked(spawn).mockImplementationOnce((() => {
-      for (const [id, spec] of Object.entries(sessions)) {
-        const { logLines, prompt } = Array.isArray(spec)
-          ? { logLines: spec, prompt: undefined }
-          : spec;
-        appendKimiSession(storeRoot, indexDirRoot, id, logLines, prompt);
+      for (const [id, logLines] of Object.entries(sessions)) {
+        appendKimiSession(storeRoot, indexDirRoot, id, logLines);
       }
       afterAppend?.();
       return makeMockChild({
@@ -1300,13 +1266,11 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
     }) as unknown as typeof spawn);
   }
 
-  const runFresh = (prompt = "test") =>
-    new KimiProvider("kimi", { cliCommand: "kimi" }).run({ prompt, cwd: "/tmp", session: {} });
-
   // Kimi 2.9.1 emits session.resume_hint only after a turn completes, so a failed
   // fresh run (no prior -r id) has no session id in its output, and it has no
-  // launch flag that names a new session. A fresh run's session is attributed only
-  // when its first `turn.prompt` is exactly this run's prompt.
+  // launch flag that names a new session. A fresh run's session is used only when
+  // the run is sandboxed and its session is the single complete append to the
+  // actor-isolated store; a shared unsandboxed home keeps the bare diagnostic.
   describe("fresh session (no prior -r id, no resume hint)", () => {
     // Sanitized from the recorded #1405 19:09 UTC session-log line root supplied:
     // key order and the `WARN  ` / double-space layout are as recorded; the
@@ -1314,30 +1278,46 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
     const recordedRefusal = (ts: string) =>
       `${ts} WARN  llm request failed  turnStep=0.1 model=kimi-code/k3 errorName=quota_exhausted errorMessage="<redacted weekly limit>" statusCode=429`;
     const PROMPT = "Synthetic #1405 fresh-run prompt\nwith a second line.";
+    const SANDBOX_HOME = "/tmp/kimi-home";
 
-    it("delivers the recorded refusal shape to the parent through the failure sink, despite a competing session", async () => {
+    /** A sandboxed actor worktree and its actor-isolated Kimi session store. */
+    async function withSandboxStore<T>(
+      fn: (worktree: string, storeRoot: string) => Promise<T>
+    ): Promise<T> {
+      const worktree = mkdtempSync(join(tmpdir(), "kimi-sandbox-1405-fresh-"));
+      const storeRoot = kimiSessionStoreDir(worktree);
+      try {
+        return await fn(worktree, storeRoot);
+      } finally {
+        rmSync(worktree, { recursive: true, force: true });
+        rmSync(storeRoot, { recursive: true, force: true });
+      }
+    }
+
+    const runFreshSandboxed = (worktree: string) =>
+      new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+        prompt: PROMPT,
+        cwd: worktree,
+        session: {},
+        sandbox: { worktreePath: worktree },
+      });
+
+    it("delivers the recorded refusal shape to the parent through the failure sink for a sandboxed fresh run", async () => {
       const { routeRunFailure } = await import("../actor/failure-sink.js");
-      await withKimiHome(async (kimiHome) => {
+      await withSandboxStore(async (worktree, storeRoot) => {
         const ts = new Date(Date.now() + 5_000).toISOString();
-        // An existing session refusing inside the same window.
-        await writeKimiStore(kimiHome, kimiHome, {
+        // An earlier session of this actor, refusing inside the same window.
+        await writeKimiStore(storeRoot, SANDBOX_HOME, {
           session_existing: [failureLogLine(ts, "errorName=existing_refusal statusCode=500")],
         });
-        // A concurrent fresh session is created and refuses during this run too.
         mockFailedRunCreating(
-          kimiHome,
-          kimiHome,
-          {
-            session_competing: {
-              logLines: [failureLogLine(ts, "errorName=competing_refusal statusCode=503")],
-              prompt: "a different actor's prompt",
-            },
-            [SESSION]: { logLines: [recordedRefusal(ts)], prompt: PROMPT },
-          },
+          storeRoot,
+          SANDBOX_HOME,
+          { [SESSION]: [recordedRefusal(ts)] },
           line({ role: "meta", type: "system.version", version: "2.9.1" })
         );
 
-        const result = await runFresh(PROMPT);
+        const result = await runFreshSandboxed(worktree);
         expect(result.success).toBe(false);
         expect(result.output).toContain(
           "[terminal error: quota_exhausted (429): <redacted weekly limit>]"
@@ -1363,237 +1343,136 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
         expect(toParent).toHaveLength(1);
         expect(toParent[0]).toContain("provider run kimi/kimi-code/k3 @ high failed.");
         expect(toParent[0]).toContain("quota_exhausted (429): <redacted weekly limit>");
-        expect(toParent[0]).not.toContain("competing_refusal");
         expect(toParent[0]).not.toContain("existing_refusal");
         expect(toParent[0]).not.toContain("turnStep");
         expect(toParent[0]).not.toContain("kimi-code/k3 errorName");
       });
     });
 
-    it("carries the refusal for a sandboxed fresh run through the persisted store", async () => {
-      const worktree = mkdtempSync(join(tmpdir(), "kimi-sandbox-1405-fresh-"));
-      const storeRoot = kimiSessionStoreDir(worktree);
-      try {
+    it("keeps the bare diagnostic in a shared home when only a foreign session with an identical prompt was appended", async () => {
+      await withKimiHome(async (kimiHome) => {
         const ts = new Date(Date.now() + 5_000).toISOString();
-        await writeKimiStore(storeRoot, "/tmp/kimi-home", {
-          session_earlier: [failureLogLine(ts, "errorName=earlier_session_error statusCode=500")],
+        await writeKimiStore(kimiHome, kimiHome, {});
+        // This run fails before indexing itself; an independent launch with the
+        // same prompt indexes itself and refuses in the same window.
+        mockFailedRunCreating(
+          kimiHome,
+          kimiHome,
+          { session_foreign_same_prompt: [recordedRefusal(ts)] },
+          line({ role: "meta", type: "system.version", version: "2.9.1" })
+        );
+        const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+          prompt: PROMPT,
+          cwd: "/tmp",
+          session: {},
         });
+        expect(result.success).toBe(false);
+        expect(result.output).not.toContain("terminal error");
+        expect(result.output).not.toContain("quota_exhausted");
+      });
+    });
+
+    it("attributes nothing when two sessions were appended to the sandbox store", async () => {
+      await withSandboxStore(async (worktree, storeRoot) => {
+        const ts = new Date(Date.now() + 5_000).toISOString();
+        await writeKimiStore(storeRoot, SANDBOX_HOME, {});
         mockFailedRunCreating(
           storeRoot,
-          "/tmp/kimi-home",
-          { [SESSION]: [failureLogLine(ts, "errorName=quota_exhausted statusCode=429")] },
-          line({ role: "assistant", content: "Sandboxed fresh." })
-        );
-
-        const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
-          prompt: "test",
-          cwd: worktree,
-          session: {},
-          sandbox: { worktreePath: worktree },
-        });
-        expect(result.output).toBe("Sandboxed fresh.\n\n[terminal error: quota_exhausted (429)]");
-      } finally {
-        rmSync(worktree, { recursive: true, force: true });
-        rmSync(storeRoot, { recursive: true, force: true });
-      }
-    });
-
-    it("attributes nothing when the run never indexed itself and one concurrent fresh session is the sole append", async () => {
-      await withKimiHome(async (kimiHome) => {
-        const ts = new Date(Date.now() + 5_000).toISOString();
-        await writeKimiStore(kimiHome, kimiHome, {});
-        mockFailedRunCreating(
-          kimiHome,
-          kimiHome,
+          SANDBOX_HOME,
           {
-            session_concurrent: {
-              logLines: [failureLogLine(ts, "errorName=concurrent_refusal statusCode=503")],
-              prompt: "a concurrent run's prompt",
-            },
+            [SESSION]: [recordedRefusal(ts)],
+            session_second: [failureLogLine(ts, "errorName=second_refusal statusCode=503")],
           },
           line({ role: "assistant", content: "No hint." })
         );
-        expect((await runFresh(PROMPT)).output).toBe("No hint.");
+        expect((await runFreshSandboxed(worktree)).output).toBe("No hint.");
       });
     });
 
-    it("attributes nothing when two appended sessions both carry this run's prompt", async () => {
-      await withKimiHome(async (kimiHome) => {
+    it("counts repeated index records for the one appended session once", async () => {
+      await withSandboxStore(async (worktree, storeRoot) => {
         const ts = new Date(Date.now() + 5_000).toISOString();
-        await writeKimiStore(kimiHome, kimiHome, {});
+        await writeKimiStore(storeRoot, SANDBOX_HOME, {});
         mockFailedRunCreating(
-          kimiHome,
-          kimiHome,
-          {
-            [SESSION]: { logLines: [recordedRefusal(ts)], prompt: PROMPT },
-            session_twin: {
-              logLines: [failureLogLine(ts, "errorName=twin_refusal statusCode=503")],
-              prompt: PROMPT,
-            },
-          },
-          line({ role: "assistant", content: "No hint." })
+          storeRoot,
+          SANDBOX_HOME,
+          { [SESSION]: [recordedRefusal(ts)] },
+          line({ role: "assistant", content: "Repeated." }),
+          () =>
+            appendFileSync(
+              join(storeRoot, "session_index.jsonl"),
+              `${JSON.stringify({ sessionId: SESSION, sessionDir: `${SANDBOX_HOME}/sessions/wd_1405/${SESSION}`, workDir: "/work" })}\n`
+            )
         );
-        expect((await runFresh(PROMPT)).output).toBe("No hint.");
-      });
-    });
-
-    it("attributes nothing when the appended session has no prompt yet, or a near-miss prompt", async () => {
-      await withKimiHome(async (kimiHome) => {
-        const ts = new Date(Date.now() + 5_000).toISOString();
-        await writeKimiStore(kimiHome, kimiHome, {});
-        mockFailedRunCreating(
-          kimiHome,
-          kimiHome,
-          { [SESSION]: { logLines: [recordedRefusal(ts)], prompt: null } },
-          line({ role: "assistant", content: "No hint." })
+        expect((await runFreshSandboxed(worktree)).output).toBe(
+          "Repeated.\n\n[terminal error: quota_exhausted (429): <redacted weekly limit>]"
         );
-        expect((await runFresh(PROMPT)).output).toBe("No hint.");
-
-        mockFailedRunCreating(
-          kimiHome,
-          kimiHome,
-          { session_near_miss: { logLines: [recordedRefusal(ts)], prompt: `${PROMPT}\n` } },
-          line({ role: "assistant", content: "No hint." })
-        );
-        expect((await runFresh(PROMPT)).output).toBe("No hint.");
       });
     });
 
     describe("an incompletely observed append attributes nothing", () => {
-      const indexPath = (home: string) => join(home, "session_index.jsonl");
+      const indexPath = (storeRoot: string) => join(storeRoot, "session_index.jsonl");
+
+      async function expectNothingWith(append: (storeRoot: string) => void): Promise<void> {
+        await withSandboxStore(async (worktree, storeRoot) => {
+          const ts = new Date(Date.now() + 5_000).toISOString();
+          await writeKimiStore(storeRoot, SANDBOX_HOME, {});
+          mockFailedRunCreating(
+            storeRoot,
+            SANDBOX_HOME,
+            { [SESSION]: [recordedRefusal(ts)] },
+            line({ role: "assistant", content: "No hint." }),
+            () => append(storeRoot)
+          );
+          expect((await runFreshSandboxed(worktree)).output).toBe("No hint.");
+        });
+      }
 
       it("when a malformed record was appended alongside the run's own", async () => {
-        await withKimiHome(async (kimiHome) => {
-          const ts = new Date(Date.now() + 5_000).toISOString();
-          await writeKimiStore(kimiHome, kimiHome, {});
-          mockFailedRunCreating(
-            kimiHome,
-            kimiHome,
-            { [SESSION]: { logLines: [recordedRefusal(ts)], prompt: PROMPT } },
-            line({ role: "assistant", content: "No hint." }),
-            () => appendFileSync(indexPath(kimiHome), '{"sessionId": "session_cut\n')
-          );
-          expect((await runFresh(PROMPT)).output).toBe("No hint.");
-        });
+        await expectNothingWith((root) =>
+          appendFileSync(indexPath(root), '{"sessionId": "session_cut\n')
+        );
       });
 
       it("when the appended range ends inside a record", async () => {
-        await withKimiHome(async (kimiHome) => {
-          const ts = new Date(Date.now() + 5_000).toISOString();
-          await writeKimiStore(kimiHome, kimiHome, {});
-          mockFailedRunCreating(
-            kimiHome,
-            kimiHome,
-            { [SESSION]: { logLines: [recordedRefusal(ts)], prompt: PROMPT } },
-            line({ role: "assistant", content: "No hint." }),
-            () => appendFileSync(indexPath(kimiHome), '{"sessionId":"session_partial","sessionD')
-          );
-          expect((await runFresh(PROMPT)).output).toBe("No hint.");
-        });
+        await expectNothingWith((root) =>
+          appendFileSync(indexPath(root), '{"sessionId":"session_partial","sessionD')
+        );
       });
 
       it("when the appended range exceeds the read bound", async () => {
-        await withKimiHome(async (kimiHome) => {
-          const ts = new Date(Date.now() + 5_000).toISOString();
-          await writeKimiStore(kimiHome, kimiHome, {});
-          mockFailedRunCreating(
-            kimiHome,
-            kimiHome,
-            { [SESSION]: { logLines: [recordedRefusal(ts)], prompt: PROMPT } },
-            line({ role: "assistant", content: "No hint." }),
-            () => {
-              // Unread sessions past the bound could include a prompt twin.
-              const filler = JSON.stringify({
-                sessionId: "session_filler",
-                sessionDir: `${kimiHome}/sessions/wd_1405/session_filler`,
-                workDir: "/work",
-                pad: "x".repeat(70 * 1024),
-              });
-              appendFileSync(indexPath(kimiHome), `${filler}\n`);
-            }
-          );
-          expect((await runFresh(PROMPT)).output).toBe("No hint.");
+        // Unread records past the bound could name a second session.
+        await expectNothingWith((root) => {
+          const filler = JSON.stringify({
+            sessionId: SESSION,
+            sessionDir: `${SANDBOX_HOME}/sessions/wd_1405/${SESSION}`,
+            workDir: "/work",
+            pad: "x".repeat(70 * 1024),
+          });
+          appendFileSync(indexPath(root), `${filler}\n`);
         });
       });
-
-      it("when more sessions were appended than are examined", async () => {
-        await withKimiHome(async (kimiHome) => {
-          const ts = new Date(Date.now() + 5_000).toISOString();
-          await writeKimiStore(kimiHome, kimiHome, {});
-          const sessions: Record<string, AppendedSession> = {
-            [SESSION]: { logLines: [recordedRefusal(ts)], prompt: PROMPT },
-          };
-          for (let i = 0; i < 8; i++) {
-            sessions[`session_other_${i}`] = { logLines: [], prompt: `other ${i}` };
-          }
-          mockFailedRunCreating(
-            kimiHome,
-            kimiHome,
-            sessions,
-            line({ role: "assistant", content: "No hint." })
-          );
-          expect((await runFresh(PROMPT)).output).toBe("No hint.");
-        });
-      });
-    });
-
-    it("does not read a session wire symlinked outside the store", async () => {
-      const { symlinkSync } = await import("node:fs");
-      const outside = mkdtempSync(join(tmpdir(), "kimi-1405-wire-outside-"));
-      try {
-        await withKimiHome(async (kimiHome) => {
-          const ts = new Date(Date.now() + 5_000).toISOString();
-          await writeKimiStore(kimiHome, kimiHome, {});
-          const outsideWire = join(outside, "wire.jsonl");
-          writeFileSync(
-            outsideWire,
-            `${JSON.stringify({ type: "turn.prompt", agentId: "main", input: [{ type: "text", text: PROMPT }] })}\n`
-          );
-          mockFailedRunCreating(
-            kimiHome,
-            kimiHome,
-            { [SESSION]: { logLines: [recordedRefusal(ts)], prompt: null } },
-            line({ role: "assistant", content: "No hint." }),
-            () => {
-              const wire = join(
-                kimiHome,
-                "sessions",
-                "wd_1405",
-                SESSION,
-                "agents",
-                "main",
-                "wire.jsonl"
-              );
-              rmSync(wire);
-              symlinkSync(outsideWire, wire);
-            }
-          );
-          expect((await runFresh(PROMPT)).output).toBe("No hint.");
-        });
-      } finally {
-        rmSync(outside, { recursive: true, force: true });
-      }
     });
 
     it("attributes nothing when no session entry was appended or the index was replaced", async () => {
       const { renameSync } = await import("node:fs");
-      await withKimiHome(async (kimiHome) => {
+      await withSandboxStore(async (worktree, storeRoot) => {
         const ts = new Date(Date.now() + 5_000).toISOString();
         // Pre-existing session only: nothing appended during the run.
-        await writeKimiStore(kimiHome, kimiHome, {
+        await writeKimiStore(storeRoot, SANDBOX_HOME, {
           [SESSION]: [failureLogLine(ts, "errorName=quota_exhausted statusCode=429")],
         });
         mockFailedRun(line({ role: "assistant", content: "No hint." }));
-        expect((await runFresh()).output).toBe("No hint.");
+        expect((await runFreshSandboxed(worktree)).output).toBe("No hint.");
 
         // Index swapped for a different file during the run: the snapshot offset no
         // longer identifies what this run appended.
         vi.mocked(spawn).mockImplementationOnce((() => {
-          const indexFile = join(kimiHome, "session_index.jsonl");
+          const indexFile = join(storeRoot, "session_index.jsonl");
           const replacement = `${indexFile}.new`;
           writeFileSync(replacement, readFileSync(indexFile));
           renameSync(replacement, indexFile);
-          appendKimiSession(kimiHome, kimiHome, "session_after_swap", [
+          appendKimiSession(storeRoot, SANDBOX_HOME, "session_after_swap", [
             failureLogLine(ts, "errorName=swapped_index_error statusCode=500"),
           ]);
           return makeMockChild({
@@ -1601,7 +1480,7 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
             exitCode: 1,
           }) as unknown as ChildProcessWithoutNullStreams;
         }) as unknown as typeof spawn);
-        expect((await runFresh()).output).toBe("No hint.");
+        expect((await runFreshSandboxed(worktree)).output).toBe("No hint.");
       });
     });
   });
