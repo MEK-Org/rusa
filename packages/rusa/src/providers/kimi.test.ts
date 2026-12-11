@@ -1122,6 +1122,109 @@ describe("KimiProvider failure error pass-through (issue #1405)", () => {
     });
   });
 
+  describe("session-store boundary on the host read", () => {
+    const LEAK = "errorName=outside_store_error statusCode=500";
+
+    async function expectBareDiagnostic(content: string): Promise<void> {
+      const { failureDiagnostic } = await import("../actor/failure-sink.js");
+      mockFailedRun(line({ role: "assistant", content }));
+      const result = await new KimiProvider("kimi", { cliCommand: "kimi" }).run({
+        prompt: "test",
+        cwd: "/tmp",
+        session: { id: SESSION },
+      });
+      expect(result.success).toBe(false);
+      expect(result.output).toBe(content);
+      expect(failureDiagnostic(result)).not.toContain("outside_store_error");
+    }
+
+    async function withOutsideDir<T>(fn: (outside: string) => Promise<T>): Promise<T> {
+      const { mkdtempSync, rmSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      const { join } = await import("node:path");
+      const outside = mkdtempSync(join(tmpdir(), "kimi-outside-1405-"));
+      try {
+        return await fn(outside);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    }
+
+    it("ignores a session log symlinked to a file outside the store", async () => {
+      const { rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      await withKimiHome((kimiHome) =>
+        withOutsideDir(async (outside) => {
+          const ts = new Date(Date.now() + 5_000).toISOString();
+          await writeKimiStore(kimiHome, kimiHome, { [SESSION]: [] });
+          const target = join(outside, "kimi-code.log");
+          writeFileSync(target, `${failureLogLine(ts, LEAK)}\n`);
+          const logPath = join(kimiHome, "sessions", "wd_1405", SESSION, "logs", "kimi-code.log");
+          rmSync(logPath);
+          symlinkSync(target, logPath);
+          await expectBareDiagnostic("Symlinked log.");
+        })
+      );
+    });
+
+    it("ignores a session directory symlinked outside the store", async () => {
+      const { mkdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      await withKimiHome((kimiHome) =>
+        withOutsideDir(async (outside) => {
+          const ts = new Date(Date.now() + 5_000).toISOString();
+          await writeKimiStore(kimiHome, kimiHome, { [SESSION]: [] });
+          mkdirSync(join(outside, "logs"));
+          writeFileSync(join(outside, "logs", "kimi-code.log"), `${failureLogLine(ts, LEAK)}\n`);
+          const sessionDir = join(kimiHome, "sessions", "wd_1405", SESSION);
+          rmSync(sessionDir, { recursive: true });
+          symlinkSync(outside, sessionDir);
+          await expectBareDiagnostic("Symlinked session dir.");
+        })
+      );
+    });
+
+    it("ignores a session index symlinked outside the store", async () => {
+      const { renameSync, symlinkSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      await withKimiHome((kimiHome) =>
+        withOutsideDir(async (outside) => {
+          const ts = new Date(Date.now() + 5_000).toISOString();
+          await writeKimiStore(kimiHome, kimiHome, {
+            [SESSION]: [failureLogLine(ts, LEAK)],
+          });
+          const indexPath = join(kimiHome, "session_index.jsonl");
+          const moved = join(outside, "session_index.jsonl");
+          renameSync(indexPath, moved);
+          symlinkSync(moved, indexPath);
+          await expectBareDiagnostic("Symlinked index.");
+        })
+      );
+    });
+
+    it("ignores a non-regular file where the session log should be", async () => {
+      // node:child_process is mocked in this file; load the real one through require.
+      const { createRequire } = await import("node:module");
+      const { execFileSync } = createRequire(import.meta.url)(
+        "node:child_process"
+      ) as typeof import("node:child_process");
+      const { mkdirSync, rmSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      await withKimiHome(async (kimiHome) => {
+        await writeKimiStore(kimiHome, kimiHome, { [SESSION]: [] });
+        const logPath = join(kimiHome, "sessions", "wd_1405", SESSION, "logs", "kimi-code.log");
+        rmSync(logPath);
+        mkdirSync(logPath);
+        await expectBareDiagnostic("Directory log.");
+        rmSync(logPath, { recursive: true });
+        // A FIFO would block a plain open-for-read; the non-blocking open plus the fd
+        // type check must reject it without hanging.
+        execFileSync("mkfifo", [logPath]);
+        await expectBareDiagnostic("FIFO log.");
+      });
+    });
+  });
+
   // Coverage boundary, not an edge case: Kimi 2.9.1 emits session.resume_hint only
   // after a turn completes, so every fresh run (no prior -r id) that fails lands here.
   it("a fresh session's failure (no prior -r id, no resume hint) gets no log fallback", async () => {

@@ -3,18 +3,19 @@ import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
   fstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { clipFailureDiagnostic, sanitizeFailureText } from "../actor/failure-sink.js";
 import type { ProviderConfig } from "../config/types.js";
 import {
@@ -138,27 +139,54 @@ function parseStreamJson(raw: string): ParsedStreamJson {
   return { responseText, sessionId, errorLine };
 }
 
-function readTailUtf8(filePath: string, maxBytes: number): { text: string; truncated: boolean } {
-  const fd = openSync(filePath, "r");
+interface ContainedTail {
+  lines: string[];
+  mtimeMs: number;
+}
+
+/**
+ * Read the bounded tail of `filePath` only if it is a regular file whose canonical
+ * path lies strictly inside the canonical `root`. Kimi's store is actor-writable
+ * sandbox state, so a lexical path check alone cannot establish where the host read
+ * lands: the path is canonicalized, opened with `O_NOFOLLOW | O_NONBLOCK` (so a
+ * FIFO cannot block the read), and the opened fd must be a regular file; mtime and
+ * tail both come from that fd. Returns undefined when
+ * the boundary cannot be established. A leading partial line is dropped when the
+ * tail was cut.
+ */
+function readContainedTail(
+  filePath: string,
+  root: string,
+  maxBytes: number
+): ContainedTail | undefined {
+  let fd: number;
   try {
-    const size = fstatSync(fd).size;
-    const start = Math.max(0, size - maxBytes);
-    const length = size - start;
-    if (length <= 0) return { text: "", truncated: false };
+    const canonicalRoot = realpathSync(root);
+    const canonicalPath = realpathSync(filePath);
+    if (!canonicalPath.startsWith(canonicalRoot + sep)) return undefined;
+    fd = openSync(
+      canonicalPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    const start = Math.max(0, stat.size - maxBytes);
+    const length = stat.size - start;
+    if (length <= 0) return { lines: [], mtimeMs: stat.mtimeMs };
     const buf = Buffer.allocUnsafe(length);
     const bytesRead = readSync(fd, buf, 0, length, start);
-    return { text: buf.subarray(0, bytesRead).toString("utf8"), truncated: start > 0 };
+    const lines = buf.subarray(0, bytesRead).toString("utf8").split("\n");
+    if (start > 0) lines.shift();
+    return { lines, mtimeMs: stat.mtimeMs };
+  } catch {
+    return undefined;
   } finally {
     closeSync(fd);
   }
-}
-
-/** Lines of a bounded tail, dropping a leading partial line when the tail was cut. */
-function readTailLines(filePath: string, maxBytes: number): string[] {
-  const { text, truncated } = readTailUtf8(filePath, maxBytes);
-  const lines = text.split("\n");
-  if (truncated) lines.shift();
-  return lines;
 }
 
 const SAFE_PATH_COMPONENT_RE = /^[\w.-]+$/;
@@ -171,20 +199,21 @@ const SAFE_PATH_COMPONENT_RE = /^[\w.-]+$/;
  * `<sessionDir>/logs/kimi-code.log`. A sandboxed run records `sessionDir` as its
  * in-sandbox path, so the entry is mapped into `storeRoot` by its components
  * below the last `sessions` directory. Only an exact `sessionId` match whose final
- * component is that id is accepted, and every component must be a plain name, so
- * the result cannot leave `storeRoot/sessions`. Any miss returns undefined: the
+ * component is that id is accepted, and every component must be a plain name; the
+ * read itself is then held to a regular file inside the canonical
+ * `storeRoot/sessions` by `readContainedTail`. Any miss returns undefined: the
  * shared global log and other sessions' logs are never consulted, because a time
  * window alone cannot attribute a line to this run.
  */
 function resolveKimiSessionLogPath(storeRoot: string, sessionId: string): string | undefined {
-  let lines: string[];
-  try {
-    lines = readTailLines(join(storeRoot, "session_index.jsonl"), KIMI_SESSION_INDEX_TAIL_BYTES);
-  } catch {
-    return undefined;
-  }
+  const index = readContainedTail(
+    join(storeRoot, "session_index.jsonl"),
+    storeRoot,
+    KIMI_SESSION_INDEX_TAIL_BYTES
+  );
+  if (!index) return undefined;
   let sessionDir: string | undefined;
-  for (const raw of lines) {
+  for (const raw of index.lines) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
     let record: unknown;
@@ -320,17 +349,12 @@ function readKimiFailureLogLine(
   const logPath = resolveKimiSessionLogPath(storeRoot, sessionId);
   if (!logPath) return undefined;
 
-  let lines: string[];
-  try {
-    if (statSync(logPath).mtimeMs < startMs - KIMI_LOG_MTIME_SLACK_MS) return undefined;
-    lines = readTailLines(logPath, KIMI_LOG_TAIL_BYTES);
-  } catch {
-    return undefined;
-  }
+  const log = readContainedTail(logPath, join(storeRoot, "sessions"), KIMI_LOG_TAIL_BYTES);
+  if (!log || log.mtimeMs < startMs - KIMI_LOG_MTIME_SLACK_MS) return undefined;
 
   let latest: string | undefined;
   let latestMs = -1;
-  for (const raw of lines) {
+  for (const raw of log.lines) {
     const match = KIMI_REQUEST_FAILURE_LINE_RE.exec(raw.trimEnd());
     if (!match) continue;
     const lineMs = Date.parse(match[1] as string);
