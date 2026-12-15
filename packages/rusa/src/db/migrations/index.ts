@@ -61,6 +61,7 @@ import { recentActivityHistoryIndexes } from "./0066_recent_activity_history_ind
 import { pushDeviceTokens } from "./0067_push_device_tokens.js";
 import { actorInboxDeliveredIndex } from "./0068_actor_inbox_delivered_index.js";
 import { meshChatPairTsIndex } from "./0069_mesh_chat_pair_ts_index.js";
+import { capabilityGrantDelegation } from "./0070_capability_grant_delegation.js";
 import type { Migration } from "./types.js";
 
 /**
@@ -134,4 +135,5 @@ export const migrations: Migration[] = [
   pushDeviceTokens,
   actorInboxDeliveredIndex,
   meshChatPairTsIndex,
+  capabilityGrantDelegation,
 ];
