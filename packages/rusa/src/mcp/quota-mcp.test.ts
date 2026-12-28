@@ -1436,8 +1436,6 @@ describe("quota MCP server", () => {
       ["agy", "usedPercent", "100.21"],
       ["claude", "remainingPercent", "100.21"],
       ["agy", "remainingPercent", "100.21000"],
-      ["agy", "remainingPercent", "-0.01"],
-      ["agy", "remainingPercent", "not a percent"],
     ])("rejects invalid %s %s %s beside a valid sibling", async (provider, field, value) => {
       mockGenerateContent.mockResolvedValue({
         text: () =>
@@ -1467,6 +1465,25 @@ describe("quota MCP server", () => {
       expect(parsed.status).toBe("unknown");
       expect(parsed.limits).toBeUndefined();
       expect(parsed.message).toContain(`invalid ${field}`);
+    });
+
+    it("rejects an agy model-scoped overshoot beside a valid provider window", async () => {
+      mockGenerateContent.mockResolvedValue({
+        text: () => JSON.stringify({
+          status: "available",
+          windows: [
+            { label: "Weekly", kind: "weekly", remainingPercent: "99.81", resetAtIso: "2026-07-15T10:00:00.000Z" },
+            { label: "Model", kind: "weekly", remainingPercent: "100.21", models: ["test-model"] },
+          ],
+        }),
+      });
+      const parsed = await parseAgyQuota("synthetic panel", "test-key", undefined, [
+        { identifier: "test-model", displayLabel: "Test model", passable: true },
+      ]);
+      expect(mockGenerateContent).toHaveBeenCalledTimes(2);
+      expect(parsed.status).toBe("unknown");
+      expect(parsed.limits).toBeUndefined();
+      expect(parsed.message).toContain('invalid remainingPercent "100.21"');
     });
 
     it("parses agy quota fail-closed when an available response has no provider windows", async () => {

@@ -599,7 +599,7 @@ function isPercentFieldPresent(value: unknown): boolean {
  * remainingPercent the model copied. Returns an error message when the window
  * carries both, neither, or text outside the provider-specific accepted range.
  */
-function resolvePercentLeft(w: LlmQuotaWindow, provider: QuotaLlmProvider): number | string {
+function resolvePercentLeft(w: LlmQuotaWindow, allowAgyRemainingOvershoot: boolean): number | string {
   const hasUsed = isPercentFieldPresent(w.usedPercent);
   const hasRemaining = isPercentFieldPresent(w.remainingPercent);
   if (hasUsed === hasRemaining) {
@@ -607,9 +607,9 @@ function resolvePercentLeft(w: LlmQuotaWindow, provider: QuotaLlmProvider): numb
   }
   const field = hasUsed ? "usedPercent" : "remainingPercent";
   const text = hasUsed ? w.usedPercent : w.remainingPercent;
-  // Agy can print a small remaining-quota overshoot. Bound it without
-  // accepting overshoots in used percentages or for other providers.
-  const max = provider === "agy" && hasRemaining ? 100.5 : 100;
+  // The half-point engineering ceiling covers the reported 100.21% and
+  // 100.47% readings; it is not a documented CLI rounding tolerance.
+  const max = allowAgyRemainingOvershoot && hasRemaining ? 100.5 : 100;
   const value = parsePrintedPercent(text, max);
   if (value === undefined) return `has invalid ${field} ${JSON.stringify(text)}`;
   return hasUsed ? 100 - value : Math.min(value, 100);
@@ -897,7 +897,7 @@ async function parseQuotaWithLlm(
       const hasExplicitModelScope = w.models !== undefined;
       const canonicalModels = resolveWindowModels(rawModels, configuredModelRefs(configuredModels));
       if (hasExplicitModelScope && canonicalModels.length === 0) continue;
-      const percentLeft = resolvePercentLeft(w, provider);
+      const percentLeft = resolvePercentLeft(w, provider === "agy" && canonicalModels.length === 0);
       if (typeof percentLeft === "string") {
         throw new Error(`Quota parse failed: window '${w.label}' ${percentLeft}`);
       }
