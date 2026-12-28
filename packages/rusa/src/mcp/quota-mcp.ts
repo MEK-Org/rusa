@@ -577,15 +577,15 @@ function describeFailedAttempt(
 
 /**
  * Read the model's copied percentage text ("43", "57.5", "43%") as a number
- * in 0-100 with at most 4 decimal places. Anything else, including a JSON
+ * up to the supplied maximum with at most 4 decimal places. Anything else, including a JSON
  * number, an unprinted decimal tail, or a runaway zero sequence, is undefined.
  */
-function parsePrintedPercent(text: unknown): number | undefined {
+function parsePrintedPercent(text: unknown, max = 100): number | undefined {
   if (typeof text !== "string") return undefined;
   const match = /^(\d{1,3}(?:\.\d{1,4})?)\s*%?$/.exec(text.trim());
   if (!match?.[1]) return undefined;
   const value = Number(match[1]);
-  return value <= 100 ? value : undefined;
+  return value <= max ? value : undefined;
 }
 
 function isPercentFieldPresent(value: unknown): boolean {
@@ -597,9 +597,9 @@ function isPercentFieldPresent(value: unknown): boolean {
 /**
  * Resolve a window's percentLeft from whichever of usedPercent or
  * remainingPercent the model copied. Returns an error message when the window
- * carries both, neither, or text that is not a printed 0-100 percentage.
+ * carries both, neither, or text outside the provider-specific accepted range.
  */
-function resolvePercentLeft(w: LlmQuotaWindow): number | string {
+function resolvePercentLeft(w: LlmQuotaWindow, provider: QuotaLlmProvider): number | string {
   const hasUsed = isPercentFieldPresent(w.usedPercent);
   const hasRemaining = isPercentFieldPresent(w.remainingPercent);
   if (hasUsed === hasRemaining) {
@@ -607,9 +607,12 @@ function resolvePercentLeft(w: LlmQuotaWindow): number | string {
   }
   const field = hasUsed ? "usedPercent" : "remainingPercent";
   const text = hasUsed ? w.usedPercent : w.remainingPercent;
-  const value = parsePrintedPercent(text);
+  // Agy can print a small remaining-quota overshoot. Bound it without
+  // accepting overshoots in used percentages or for other providers.
+  const max = provider === "agy" && hasRemaining ? 100.5 : 100;
+  const value = parsePrintedPercent(text, max);
   if (value === undefined) return `has invalid ${field} ${JSON.stringify(text)}`;
-  return hasUsed ? 100 - value : value;
+  return hasUsed ? 100 - value : Math.min(value, 100);
 }
 
 /** A printed whole-credit balance: grouped (`3,336`) or plain (`0`). */
@@ -894,7 +897,7 @@ async function parseQuotaWithLlm(
       const hasExplicitModelScope = w.models !== undefined;
       const canonicalModels = resolveWindowModels(rawModels, configuredModelRefs(configuredModels));
       if (hasExplicitModelScope && canonicalModels.length === 0) continue;
-      const percentLeft = resolvePercentLeft(w);
+      const percentLeft = resolvePercentLeft(w, provider);
       if (typeof percentLeft === "string") {
         throw new Error(`Quota parse failed: window '${w.label}' ${percentLeft}`);
       }

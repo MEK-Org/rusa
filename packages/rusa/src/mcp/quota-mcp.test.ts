@@ -1373,6 +1373,102 @@ describe("quota MCP server", () => {
       }
     });
 
+    it.each([
+      ["100.21", "99.81", 100, 99.81],
+      ["99.81", "100.47", 99.81, 100],
+      ["100.5", "99.81", 100, 99.81],
+    ])("bounds agy remaining overshoots while preserving both windows (%s, %s)", async (weekly, fiveHour, expectedWeekly, expectedFiveHour) => {
+      const panel = `GEMINI MODELS\nWeekly Limit: ${weekly}% remaining, resets 2026-07-15T10:00:00.000Z\n5h Limit: ${fiveHour}% remaining, resets 2026-07-12T15:00:00.000Z`;
+      mockGenerateContent.mockResolvedValue({
+        text: () =>
+          JSON.stringify({
+            status: "available",
+            windows: [
+              {
+                label: "Weekly Limit",
+                kind: "weekly",
+                remainingPercent: weekly,
+                resetAtIso: "2026-07-15T10:00:00.000Z",
+                scope: "provider",
+              },
+              {
+                label: "5h Limit",
+                kind: "five_hour",
+                remainingPercent: fiveHour,
+                resetAtIso: "2026-07-12T15:00:00.000Z",
+                scope: "provider",
+              },
+            ],
+          }),
+      });
+
+      const parsed = await parseAgyQuota(panel, "test-key");
+
+      expect(mockGenerateContent).toHaveBeenCalledTimes(1);
+      expect(parsed.status).toBe("available");
+      expect(parsed.limits).toEqual([
+        {
+          label: "Weekly Limit",
+          kind: "weekly",
+          percentLeft: expectedWeekly,
+          resetAtIso: "2026-07-15T10:00:00.000Z",
+          scope: { provider: "agy" },
+        },
+        {
+          label: "5h Limit",
+          kind: "five_hour",
+          percentLeft: expectedFiveHour,
+          resetAtIso: "2026-07-12T15:00:00.000Z",
+          scope: { provider: "agy" },
+        },
+      ]);
+      const inferred = inferQuotaState(
+        { provider: "agy", status: "available", limits: parsed.limits },
+        undefined,
+        "2026-07-12T10:00:00.000Z"
+      );
+      expect(inferred.limits).toEqual(parsed.limits);
+      expect(inferred.explanations ?? []).toEqual([]);
+    });
+
+    it.each([
+      ["agy", "remainingPercent", "100.5001"],
+      ["agy", "usedPercent", "100.21"],
+      ["claude", "remainingPercent", "100.21"],
+      ["agy", "remainingPercent", "100.21000"],
+      ["agy", "remainingPercent", "-0.01"],
+      ["agy", "remainingPercent", "not a percent"],
+    ])("rejects invalid %s %s %s beside a valid sibling", async (provider, field, value) => {
+      mockGenerateContent.mockResolvedValue({
+        text: () =>
+          JSON.stringify({
+            status: "available",
+            windows: [
+              {
+                label: "Weekly",
+                kind: "weekly",
+                [field]: value,
+                resetAtIso: "2026-07-15T10:00:00.000Z",
+              },
+              {
+                label: "5h",
+                kind: "five_hour",
+                remainingPercent: "99.81",
+                resetAtIso: "2026-07-12T15:00:00.000Z",
+              },
+            ],
+          }),
+      });
+      const parsed =
+        provider === "agy"
+          ? await parseAgyQuota("synthetic panel", "test-key")
+          : await parseClaudeQuota("synthetic panel", "test-key");
+      expect(mockGenerateContent).toHaveBeenCalledTimes(2);
+      expect(parsed.status).toBe("unknown");
+      expect(parsed.limits).toBeUndefined();
+      expect(parsed.message).toContain(`invalid ${field}`);
+    });
+
     it("parses agy quota fail-closed when an available response has no provider windows", async () => {
       mockGenerateContent.mockResolvedValue({
         text: () =>
