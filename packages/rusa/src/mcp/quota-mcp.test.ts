@@ -1469,13 +1469,24 @@ describe("quota MCP server", () => {
 
     it("rejects an agy model-scoped overshoot beside a valid provider window", async () => {
       mockGenerateContent.mockResolvedValue({
-        text: () => JSON.stringify({
-          status: "available",
-          windows: [
-            { label: "Weekly", kind: "weekly", remainingPercent: "99.81", resetAtIso: "2026-07-15T10:00:00.000Z" },
-            { label: "Model", kind: "weekly", remainingPercent: "100.21", models: ["test-model"] },
-          ],
-        }),
+        text: () =>
+          JSON.stringify({
+            status: "available",
+            windows: [
+              {
+                label: "Weekly",
+                kind: "weekly",
+                remainingPercent: "99.81",
+                resetAtIso: "2026-07-15T10:00:00.000Z",
+              },
+              {
+                label: "Model",
+                kind: "weekly",
+                remainingPercent: "100.21",
+                models: ["test-model"],
+              },
+            ],
+          }),
       });
       const parsed = await parseAgyQuota("synthetic panel", "test-key", undefined, [
         { identifier: "test-model", displayLabel: "Test model", passable: true },

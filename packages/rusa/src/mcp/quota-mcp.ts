@@ -599,7 +599,10 @@ function isPercentFieldPresent(value: unknown): boolean {
  * remainingPercent the model copied. Returns an error message when the window
  * carries both, neither, or text outside the provider-specific accepted range.
  */
-function resolvePercentLeft(w: LlmQuotaWindow, allowAgyRemainingOvershoot: boolean): number | string {
+function resolvePercentLeft(
+  w: LlmQuotaWindow,
+  allowAgyRemainingOvershoot: boolean
+): number | string {
   const hasUsed = isPercentFieldPresent(w.usedPercent);
   const hasRemaining = isPercentFieldPresent(w.remainingPercent);
   if (hasUsed === hasRemaining) {
