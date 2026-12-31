@@ -13,7 +13,9 @@ import {
  * The leader's half of a run bound to its execution host (#1020). The host
  * keeps the material; the leader keeps only what the host sent in full
  * because it could not keep it, in its own store under the same key, so a
- * reader can find every original.
+ * reader can find every original. A result the leader wrote itself after
+ * losing the host is not one of those: the host still has whatever the run
+ * produced, and a local copy would only shadow it (#1418).
  *
  * `recordLegacyPrompt` is the leader's prompt store for runs with no binding.
  */
@@ -51,8 +53,9 @@ export function runMaterialListener(
     onEnd: (event) => {
       if (!boundRuns.delete(event.runId)) return;
       try {
-        if (event.terminal.kind === "result" && !event.terminal.result.outputBound) {
-          const { output } = event.terminal.result;
+        const { terminal } = event;
+        if (terminal.kind === "result" && !terminal.synthesized && !terminal.result.outputBound) {
+          const { output } = terminal.result;
           retainFallback(event.runId, "output", () =>
             store.putOutput(actorId, event.runId, output)
           );

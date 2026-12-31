@@ -93,6 +93,73 @@ describe("runMaterialListener", () => {
     });
     expect(local.read("worker", other, "output")).toEqual({ status: "missing" });
   });
+
+  // The same text twice: only provenance tells the leader's disconnect
+  // diagnostic from a host that genuinely sent that output in full (#1418).
+  const diagnostic = { success: false, exitCode: -1, output: "Remote actor exited (-1)" };
+
+  it("keeps no leader-written disconnect result, so a host without the output reads as missing", async () => {
+    const local = store();
+    const listener = runMaterialListener("worker", local, () => {}, log);
+    await listener.onStart?.(start({ version: 1, host: "mac" }));
+    await listener.onEnd?.({
+      actorId: "worker",
+      runId: RUN,
+      terminal: { kind: "result", result: diagnostic, synthesized: true },
+    });
+    expect(local.read("worker", RUN, "output")).toEqual({ status: "missing" });
+
+    // With no leader copy to shadow it, the host's answer is the answer: here
+    // it kept nothing, so the read is missing rather than the diagnostic.
+    const asked: string[] = [];
+    expect(
+      await readRunMaterial(
+        {
+          binding: () => ({ version: 1, host: "mac" }),
+          local,
+          remote: async (host) => {
+            asked.push(host);
+            return { status: "missing" };
+          },
+        },
+        "worker",
+        RUN,
+        "output"
+      )
+    ).toEqual({ status: 404, body: { error: "output not retained" } });
+    expect(asked).toEqual(["mac"]);
+  });
+
+  it("still keeps a host's full output with the diagnostic's exact text, read before the host", async () => {
+    const local = store();
+    const listener = runMaterialListener("worker", local, () => {}, log);
+    await listener.onStart?.(start({ version: 1, host: "mac" }));
+    await listener.onEnd?.({
+      actorId: "worker",
+      runId: RUN,
+      terminal: { kind: "result", result: diagnostic },
+    });
+    const asked: string[] = [];
+    expect(
+      await readRunMaterial(
+        {
+          binding: () => ({ version: 1, host: "mac" }),
+          local,
+          remote: async (host) => {
+            asked.push(host);
+            return { status: "missing" };
+          },
+        },
+        "worker",
+        RUN,
+        "output"
+      )
+    ).toMatchObject({
+      status: 200,
+      body: { output: diagnostic.output, bytes: 24, source: "leader" },
+    });
+    expect(asked).toEqual([]);
+  });
 });
 
 describe("readRunMaterial", () => {

@@ -829,7 +829,7 @@ export class ActorHandle implements MeshActor {
         // failed result and no parent notice. Its work is still unhandled, and
         // the follower's registration on the new revision dispatches it.
         if (isUpdateRestart) void this.endQueuedRun("unreported", true);
-        else void this.endRun({ success: false, output: error.message, exitCode: -1 });
+        else void this.endRun({ success: false, output: error.message, exitCode: -1 }, true);
       } else if (this.queuedRunId && !retained) {
         void this.endQueuedRun("start-cancelled", false);
       }
@@ -851,7 +851,7 @@ export class ActorHandle implements MeshActor {
    * not the trigger, decides whether anything ends. The flag is cleared before
    * awaiting so a disconnect landing mid-completion finds nothing left to end.
    */
-  private endRun(result: RunResult): void | Promise<void> {
+  private endRun(result: RunResult, synthesized = false): void | Promise<void> {
     const runId = this.startedRunId;
     if (!this.runOpen || !runId) return;
     this.runOpen = false;
@@ -877,7 +877,7 @@ export class ActorHandle implements MeshActor {
     return this.opts.context.lifecycle.emit("onEnd", {
       actorId: this.id,
       runId,
-      terminal: { kind: "result", result },
+      terminal: { kind: "result", result, ...(synthesized ? { synthesized } : {}) },
     });
   }
 

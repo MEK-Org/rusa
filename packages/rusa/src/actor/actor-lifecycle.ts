@@ -55,7 +55,20 @@ export interface ActorLifecycleErrorEvent extends ActorLifecycleRunEvent {
 export type ActorLifecycleAbandonmentReason = "start-cancelled" | "coalesced" | "unreported";
 
 export type ActorLifecycleTerminal =
-  | { kind: "result"; result: RunResult }
+  | {
+      kind: "result";
+      result: RunResult;
+      /**
+       * Set when the leader synthesized this result in place of one the run's
+       * remote host never reported (#1418): `ActorHandle.fail()` while the run
+       * is open, after a lost or closed channel, a startup timeout, a follower
+       * `fatal` event, or an error processing the host's messages. Its output
+       * is the leader's diagnostic, not the run's output, whatever its text.
+       * Results a run actually produced leave it unset, wherever the run
+       * executed. A caller that books a result the host did not report sets it.
+       */
+      synthesized?: true;
+    }
   | { kind: "abandoned"; reason: ActorLifecycleAbandonmentReason; started: boolean };
 
 export interface ActorLifecycleEndEvent extends ActorLifecycleRunEvent {
