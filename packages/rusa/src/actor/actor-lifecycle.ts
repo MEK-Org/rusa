@@ -55,7 +55,16 @@ export interface ActorLifecycleErrorEvent extends ActorLifecycleRunEvent {
 export type ActorLifecycleAbandonmentReason = "start-cancelled" | "coalesced" | "unreported";
 
 export type ActorLifecycleTerminal =
-  | { kind: "result"; result: RunResult }
+  | {
+      kind: "result";
+      result: RunResult;
+      /**
+       * Set when the leader wrote this result itself because the connection to
+       * the run's host failed before the host reported one (#1418). Its output
+       * is the leader's diagnostic, not the run's output, whatever its text.
+       */
+      origin?: "leader";
+    }
   | { kind: "abandoned"; reason: ActorLifecycleAbandonmentReason; started: boolean };
 
 export interface ActorLifecycleEndEvent extends ActorLifecycleRunEvent {

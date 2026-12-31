@@ -93,6 +93,105 @@ describe("runMaterialListener", () => {
     });
     expect(local.read("worker", other, "output")).toEqual({ status: "missing" });
   });
+
+  // The same text twice: only provenance tells the leader's disconnect
+  // diagnostic from a host that genuinely sent that output in full (#1418).
+  const diagnostic = { success: false, exitCode: -1, output: "Remote actor exited (-1)" };
+
+  it("keeps no leader-written disconnect result, so reads reach the host or report it missing", async () => {
+    const local = store();
+    const listener = runMaterialListener("worker", local, () => {}, log);
+    await listener.onStart?.(start({ version: 1, host: "mac" }));
+    await listener.onEnd?.({
+      actorId: "worker",
+      runId: RUN,
+      terminal: { kind: "result", result: diagnostic, origin: "leader" },
+    });
+    expect(local.read("worker", RUN, "output")).toEqual({ status: "missing" });
+
+    const hostOutput = "partial work\n[Task interrupted by responsive-notification]";
+    const asked: string[] = [];
+    const reader = (remote: RunMaterialReaderDeps["remote"]): RunMaterialReaderDeps => ({
+      binding: () => ({ version: 1, host: "mac" }),
+      local,
+      remote: (host, actorId, request) => {
+        asked.push(host);
+        return remote(host, actorId, request);
+      },
+    });
+    expect(
+      await readRunMaterial(
+        reader(async () => ({
+          status: "ok",
+          bytes: Buffer.byteLength(hostOutput),
+          sha256: "d".repeat(64),
+          content: Buffer.from(hostOutput),
+        })),
+        "worker",
+        RUN,
+        "output"
+      )
+    ).toEqual({
+      status: 200,
+      body: {
+        output: hostOutput,
+        bytes: Buffer.byteLength(hostOutput),
+        sha256: "d".repeat(64),
+        source: "host",
+      },
+    });
+    expect(
+      await readRunMaterial(
+        reader(async () => ({ status: "missing" })),
+        "worker",
+        RUN,
+        "output"
+      )
+    ).toEqual({ status: 404, body: { error: "output not retained" } });
+    expect(
+      await readRunMaterial(
+        reader(() => Promise.reject(new MaterialReadUnavailableError("offline", "gone"))),
+        "worker",
+        RUN,
+        "output"
+      )
+    ).toEqual({
+      status: 503,
+      body: { error: "materialHostUnavailable", host: "mac", reason: "offline" },
+    });
+    expect(asked).toEqual(["mac", "mac", "mac"]);
+  });
+
+  it("still keeps a host's full output with the diagnostic's exact text, read before the host", async () => {
+    const local = store();
+    const listener = runMaterialListener("worker", local, () => {}, log);
+    await listener.onStart?.(start({ version: 1, host: "mac" }));
+    await listener.onEnd?.({
+      actorId: "worker",
+      runId: RUN,
+      terminal: { kind: "result", result: diagnostic },
+    });
+    const asked: string[] = [];
+    expect(
+      await readRunMaterial(
+        {
+          binding: () => ({ version: 1, host: "mac" }),
+          local,
+          remote: async (host) => {
+            asked.push(host);
+            return { status: "missing" };
+          },
+        },
+        "worker",
+        RUN,
+        "output"
+      )
+    ).toMatchObject({
+      status: 200,
+      body: { output: diagnostic.output, bytes: 24, source: "leader" },
+    });
+    expect(asked).toEqual([]);
+  });
 });
 
 describe("readRunMaterial", () => {
