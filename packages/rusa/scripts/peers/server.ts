@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { runMigrations } from "../../src/db/migrations/runner.js";
 import { SqliteActorRepository } from "../../src/db/repositories/sqlite-actor-repository.js";
 
-async function listen(server: Server, port = 0) {
+export async function listen(server: Server, port = 0) {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", resolve);
@@ -49,7 +49,7 @@ async function home(name: string, handles: string[], guestIds: string[]) {
   });
   const url = await listen(server);
   console.log(name, url);
-  return async (guestView: boolean) => {
+  async function read(guestView: boolean) {
     const response = await fetch(`${url}/directory`, {
       headers: { Authorization: guestView ? guest : member },
       signal: AbortSignal.timeout(1200),
@@ -57,17 +57,22 @@ async function home(name: string, handles: string[], guestIds: string[]) {
     });
     if (!response.ok) throw Error("Directory unavailable");
     return response.text();
-  };
+  }
+  return { server, read, url };
 }
 
-const north = await home("North", ["swift-fox", "grey-heron", "blue-jay", "hidden-north"], ["0"]);
-const south = await home(
+export const north = await home(
+  "North",
+  ["swift-fox", "grey-heron", "blue-jay", "hidden-north"],
+  ["0"]
+);
+export const south = await home(
   "South",
   ["swift-fox", "gold-finch", "sea-otter", "hidden-south"],
   ["0", "2"]
 );
-const page = readFileSync("scripts/peers/index.html");
-const gateway = createServer(async (req, res) => {
+const page = readFileSync(new URL("../../scripts/peers/index.html", import.meta.url));
+export const gateway = createServer(async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader(
@@ -79,7 +84,7 @@ const gateway = createServer(async (req, res) => {
   const searchParams = new URLSearchParams(query);
   if (pathname === "/")
     return res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page);
-  const read = pathname === "/north" ? north : pathname === "/south" ? south : null;
+  const read = pathname === "/north" ? north.read : pathname === "/south" ? south.read : null;
   if (!read) return res.writeHead(404).end();
   try {
     const data = await read(searchParams.get("view") !== "member");
@@ -88,4 +93,5 @@ const gateway = createServer(async (req, res) => {
     res.writeHead(503).end();
   }
 });
-console.log("Dashboard", await listen(gateway, Number(process.argv[2] ?? 4173)));
+export const base = await listen(gateway, Number(process.argv[2] ?? 4173));
+console.log("Dashboard", base);

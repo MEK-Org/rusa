@@ -59,7 +59,7 @@ const cards = document.querySelector('#cards');
 const rows = {};
 let disconnected=false;
 let active;
-viewer.value=query.get('view')==='guest'?'guest':'member';
+viewer.value=(query.get('view')??'member')==='member'?'member':'guest';
 function element(tag,text){
   const el=document.createElement(tag);
   el.textContent=text;
@@ -98,7 +98,6 @@ function render(){
 async function load(id,session){
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),2500);
-  if(id===peer&&disconnected)controller.abort();
   let result;
   try{
     const response=await fetch(`${id}?view=${viewer.value}`,{signal:controller.signal});
@@ -112,10 +111,10 @@ function refresh(clear){
   active={};
   for(const id of [local,peer]){
     if(clear)delete rows[id];
-    if(id===peer&&disconnected)rows[id]=null;
+    if(id===peer&&disconnected){rows[id]=null;continue}
     load(id,active);
   }
-  if(clear||disconnected)render();
+  if(clear||disconnected||!rows[peer])render();
 }
 function configure(){
   for(const link of document.links){
@@ -128,7 +127,7 @@ function configure(){
 }
 viewer.onchange=configure;
 filter.oninput=render;
-toggle.onclick=()=>{disconnected=!disconnected;refresh(false)};
+toggle.onclick=()=>{disconnected=!disconnected;delete rows[peer];refresh(false)};
 configure();
 setInterval(()=>refresh(false),5000);
 </script>
