@@ -614,11 +614,11 @@ describe("follower registration recovery", () => {
     expect(firstLifecycle.filter((event) => event.type === "end")).toEqual([
       expect.objectContaining({
         // The disconnect is still booked as this failed result; only its
-        // origin marks the output as the leader's own diagnostic (#1418).
+        // synthesized mark says its output is the leader's own diagnostic (#1418).
         terminal: {
           kind: "result",
           result: { success: false, output: "Remote actor exited (-1)", exitCode: -1 },
-          origin: "leader",
+          synthesized: true,
         },
       }),
     ]);

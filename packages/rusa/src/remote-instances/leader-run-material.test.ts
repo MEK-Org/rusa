@@ -105,7 +105,7 @@ describe("runMaterialListener", () => {
     await listener.onEnd?.({
       actorId: "worker",
       runId: RUN,
-      terminal: { kind: "result", result: diagnostic, origin: "leader" },
+      terminal: { kind: "result", result: diagnostic, synthesized: true },
     });
     expect(local.read("worker", RUN, "output")).toEqual({ status: "missing" });
 

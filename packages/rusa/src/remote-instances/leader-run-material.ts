@@ -54,11 +54,7 @@ export function runMaterialListener(
       if (!boundRuns.delete(event.runId)) return;
       try {
         const { terminal } = event;
-        if (
-          terminal.kind === "result" &&
-          terminal.origin !== "leader" &&
-          !terminal.result.outputBound
-        ) {
+        if (terminal.kind === "result" && !terminal.synthesized && !terminal.result.outputBound) {
           const { output } = terminal.result;
           retainFallback(event.runId, "output", () =>
             store.putOutput(actorId, event.runId, output)
