@@ -14,7 +14,7 @@ handover path. East accepts the record only over a pointer to the leader, with
 its parent and handle targets already known. A committed release followed by a
 crash leaves neither database with a full local row. The leader can replay its
 copy after reopening. East checks links before release and again on install.
-A table in the temporary East fixture records generation one and the digest of
+A table in the temporary East fixture records the generation and the digest of
 the exact serialized record in the same transaction as installation. A receipt
 write failure rolls both back. Replay after restart acknowledges the same bytes
 without overwriting later edits. A different payload is refused. These receipts
@@ -23,7 +23,12 @@ assume trusted inputs and stable serialization. They are not authorization.
 The check prints both placement tables. Native and portable end up local on
 East (null instance), while the actor with inbox work remains on the leader.
 Only empty tail context and explicit fresh native sessions are exercised.
-Only the first move is allowed. Generations zero and two are refused.
+The fixture seeds both homes with the previous generation. Native moves from
+zero to one and portable from seven to eight. Release advances the leader's
+generation and blocks eligibility until it verifies the matching East receipt
+and local row. Lost acknowledgement leaves both homes ineligible across restart.
+A missing receipt blocks confirmation. Only the confirmed home and generation
+pass the fixture predicate. This predicate has no connection to a live scheduler.
 There is no transport, live admission barrier, repeated move, provider launch,
 history or file transfer. The fixture assumes trusted records, fixed home names
 and prearranged links. This is a storage experiment pending #1021 and #1199.

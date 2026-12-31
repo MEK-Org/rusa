@@ -7,6 +7,14 @@ import { InstanceActorRepository } from "../../src/db/repositories/instance-acto
 import { ReferenceCacheRepository } from "../../src/db/repositories/reference-cache-repository.js";
 import { SqliteActorRepository } from "../../src/db/repositories/sqlite-actor-repository.js";
 
+function placement(db: Database.Database, id: string) {
+  const row = db.prepare("SELECT generation, ready FROM fixture_placement WHERE id = ?").get(id) as
+    | { generation: number; ready: number }
+    | undefined;
+  if (!row) throw new Error("Unknown placement");
+  return row;
+}
+
 export function release(
   db: Database.Database,
   target: Database.Database,
@@ -19,9 +27,10 @@ export function release(
   const actors = new InstanceActorRepository(local, new ReferenceCacheRepository(db));
   return db
     .transaction(() => {
-      // Only the initial placement (generation zero) exists in this fixture.
-      if (generation !== 1) throw new Error("Stale or skipped generation");
       const pointer = local.pointer(id);
+      const current = placement(db, id);
+      if (generation !== current.generation + (pointer ? 0 : 1))
+        throw new Error("Stale or skipped generation");
       if (pointer && pointer.instance !== destination) throw new Error("Different destination");
       const record = actors.get(id);
       if (!record || !record.parentId || record.status !== "active" || !destination)
@@ -58,6 +67,10 @@ export function release(
         executionConfig: { executionTarget: destination },
       };
       checkPointers(new SqliteActorRepository(target), moved);
+      db.prepare("UPDATE fixture_placement SET generation = ?, ready = 0 WHERE id = ?").run(
+        generation,
+        id
+      );
       actors.handOver({ id, instance: destination }, moved);
       return { generation, record: moved };
     })
@@ -77,7 +90,6 @@ export function accept(
   home: string,
   { generation, record }: ReturnType<typeof release>
 ) {
-  if (generation !== 1) throw new Error("Stale or skipped generation");
   if (record.executionConfig?.executionTarget !== home || record.sessionId !== undefined)
     throw new Error("Wrong handoff");
   const actors = new SqliteActorRepository(db);
@@ -87,6 +99,9 @@ export function accept(
       const receipt = db
         .prepare("SELECT generation, digest FROM fixture_installs WHERE id = ?")
         .get(record.id) as { generation: number; digest: string } | undefined;
+      const current = placement(db, record.id);
+      if (generation !== current.generation + (receipt ? 0 : 1))
+        throw new Error("Stale or skipped generation");
       if (receipt) {
         if (
           receipt.generation !== generation ||
@@ -97,6 +112,10 @@ export function accept(
         return "acknowledged";
       }
       checkPointers(actors, record);
+      db.prepare("UPDATE fixture_placement SET generation = ?, ready = 1 WHERE id = ?").run(
+        generation,
+        record.id
+      );
       actors.upsert({ ...record, executionConfig: undefined });
       db.prepare("INSERT INTO fixture_installs VALUES (?, ?, ?)").run(
         record.id,
@@ -106,4 +125,38 @@ export function accept(
       return "installed";
     })
     .immediate();
+}
+
+// Offline stand-in for the leader checking a durable destination receipt.
+// Both databases are quiescent, so the destination cannot change during the check.
+export function confirm(
+  source: Database.Database,
+  target: Database.Database,
+  id: string,
+  generation: number
+) {
+  source
+    .transaction(() => {
+      if (!new SqliteActorRepository(source).pointer(id) || !placement(target, id).ready)
+        throw new Error("Destination not ready");
+      const move = release(source, target, id, "east", generation);
+      const digest = createHash("sha256").update(JSON.stringify(move.record)).digest("hex");
+      if (
+        placement(target, id).generation !== generation ||
+        !new SqliteActorRepository(target).get(id) ||
+        !target
+          .prepare("SELECT 1 FROM fixture_installs WHERE id = ? AND generation = ? AND digest = ?")
+          .get(id, generation, digest)
+      )
+        throw new Error("Missing prior install");
+      source.prepare("UPDATE fixture_placement SET ready = 1 WHERE id = ?").run(id);
+    })
+    .immediate();
+}
+
+export function eligible(source: Database.Database, id: string, generation: number, home: string) {
+  const current = placement(source, id);
+  const actors = new SqliteActorRepository(source);
+  const owner = actors.pointer(id)?.instance ?? (actors.get(id) ? "leader" : undefined);
+  return current.ready === 1 && current.generation === generation && owner === home;
 }
