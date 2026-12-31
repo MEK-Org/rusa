@@ -59,9 +59,12 @@ export type ActorLifecycleTerminal =
       kind: "result";
       result: RunResult;
       /**
-       * Set when the leader wrote this result itself because the connection to
-       * the run's host failed before the host reported one (#1418). Its output
+       * Set when the leader wrote this result itself because it failed the
+       * handle while the run was still open, before the host reported one
+       * (#1418): a lost or closed channel, a startup timeout, a follower
+       * `fatal` event, or an error processing the host's messages. Its output
        * is the leader's diagnostic, not the run's output, whatever its text.
+       * A caller that books a result the host did not report should mark it.
        */
       origin?: "leader";
     }

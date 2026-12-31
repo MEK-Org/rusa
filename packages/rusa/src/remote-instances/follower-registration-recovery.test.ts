@@ -659,9 +659,14 @@ describe("follower registration recovery", () => {
     if (!displaced?.material) throw new Error("expected the displaced run to be bound");
     expect(displaced.material).toEqual({ version: 1, host: "retained-follower" });
     const hostStore = new RunMaterialStore(join(followerHome, RUN_MATERIAL_ROOT));
+    // Pinned to the fixture: the displaced provider run's own output plus the
+    // follower's interruption marker, so a host holding anything else fails.
+    const displacedOutput = "old-leader-run\n[Task interrupted by responsive-notification]";
     const original = hostStore.read(worker.id, displaced.runId, "output");
     if (original.status !== "ok") throw new Error(`expected host output, got ${original.status}`);
-    expect(original.sha256).toBe(createHash("sha256").update(original.content).digest("hex"));
+    expect(original.content.toString("utf8")).toBe(displacedOutput);
+    expect(original.bytes).toBe(60);
+    expect(original.sha256).toBe(createHash("sha256").update(displacedOutput).digest("hex"));
     const hostCalls: string[] = [];
     const read = await readRunMaterial(
       {
@@ -680,8 +685,8 @@ describe("follower registration recovery", () => {
     expect(read).toEqual({
       status: 200,
       body: {
-        output: original.content.toString("utf8"),
-        bytes: original.bytes,
+        output: displacedOutput,
+        bytes: 60,
         sha256: original.sha256,
         source: "host",
       },

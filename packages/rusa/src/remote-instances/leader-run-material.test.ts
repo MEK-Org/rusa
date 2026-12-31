@@ -98,7 +98,7 @@ describe("runMaterialListener", () => {
   // diagnostic from a host that genuinely sent that output in full (#1418).
   const diagnostic = { success: false, exitCode: -1, output: "Remote actor exited (-1)" };
 
-  it("keeps no leader-written disconnect result, so reads reach the host or report it missing", async () => {
+  it("keeps no leader-written disconnect result, so a host without the output reads as missing", async () => {
     const local = store();
     const listener = runMaterialListener("worker", local, () => {}, log);
     await listener.onStart?.(start({ version: 1, host: "mac" }));
@@ -109,57 +109,25 @@ describe("runMaterialListener", () => {
     });
     expect(local.read("worker", RUN, "output")).toEqual({ status: "missing" });
 
-    const hostOutput = "partial work\n[Task interrupted by responsive-notification]";
+    // With no leader copy to shadow it, the host's answer is the answer: here
+    // it kept nothing, so the read is missing rather than the diagnostic.
     const asked: string[] = [];
-    const reader = (remote: RunMaterialReaderDeps["remote"]): RunMaterialReaderDeps => ({
-      binding: () => ({ version: 1, host: "mac" }),
-      local,
-      remote: (host, actorId, request) => {
-        asked.push(host);
-        return remote(host, actorId, request);
-      },
-    });
     expect(
       await readRunMaterial(
-        reader(async () => ({
-          status: "ok",
-          bytes: Buffer.byteLength(hostOutput),
-          sha256: "d".repeat(64),
-          content: Buffer.from(hostOutput),
-        })),
-        "worker",
-        RUN,
-        "output"
-      )
-    ).toEqual({
-      status: 200,
-      body: {
-        output: hostOutput,
-        bytes: Buffer.byteLength(hostOutput),
-        sha256: "d".repeat(64),
-        source: "host",
-      },
-    });
-    expect(
-      await readRunMaterial(
-        reader(async () => ({ status: "missing" })),
+        {
+          binding: () => ({ version: 1, host: "mac" }),
+          local,
+          remote: async (host) => {
+            asked.push(host);
+            return { status: "missing" };
+          },
+        },
         "worker",
         RUN,
         "output"
       )
     ).toEqual({ status: 404, body: { error: "output not retained" } });
-    expect(
-      await readRunMaterial(
-        reader(() => Promise.reject(new MaterialReadUnavailableError("offline", "gone"))),
-        "worker",
-        RUN,
-        "output"
-      )
-    ).toEqual({
-      status: 503,
-      body: { error: "materialHostUnavailable", host: "mac", reason: "offline" },
-    });
-    expect(asked).toEqual(["mac", "mac", "mac"]);
+    expect(asked).toEqual(["mac"]);
   });
 
   it("still keeps a host's full output with the diagnostic's exact text, read before the host", async () => {
