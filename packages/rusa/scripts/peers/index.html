@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Actor directory · Rusa</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f8;color:#202a3b;font:16px/1.5 system-ui,sans-serif}
+header{background:#172438;color:white}
+nav,main{max-width:1000px;margin:auto;padding:20px 5%}
+nav,.bar,.row,.tools{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+nav{justify-content:space-between}
+strong{font-size:20px;letter-spacing:-.6px}
+nav span{color:#c7d3e8;font-size:14px}
+h1{font-size:clamp(29px,5vw,42px);letter-spacing:-1.4px;margin:16px 0 0}
+p,small{color:#556175}
+p{margin:6px 0 22px}
+button,select,input,a{font:inherit;font-size:15px;padding:10px 14px;background:white;border:1px solid #c8d0df;border-radius:9px;color:inherit}
+a,button,select{cursor:pointer;text-decoration:none}
+a[aria-current],button:hover{background:#254fbb;color:white;border-color:#254fbb}
+.tools{margin:26px 0 20px;gap:8px}
+input{flex:1;min-width:130px;width:100%}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(295px,100%),1fr));gap:18px}
+section{background:white;border:1px solid #d8dfea;border-radius:16px;overflow:hidden}
+.bar,.row{padding:18px;gap:10px}
+.bar{background:#fafbfd}
+h2{font-size:20px;margin:0}
+em{margin-left:auto;font:600 13px system-ui;background:#dbf6eb;color:#076450;border-radius:18px;padding:5px 10px}
+.off{color:#96451b;background:#ffeadb}
+.row{border-top:1px solid #e5e9ef}
+.row b{display:grid;place-items:center;width:39px;height:39px;border-radius:12px;background:#e3edff;color:#2354aa}
+#south b{background:#f2e7ff;color:#7144a6}
+.row small{display:block}
+footer{margin:22px 0;color:#59677c;font-size:14px}
+@media(max-width:560px){input{flex-basis:100%}.tools button{flex:1}}
+</style>
+<header><nav><strong>Rusa / Peers</strong><span>Read-only demo</span></nav></header>
+<main>
+<h1>Actor directory</h1>
+<p>Each instance decides which actors your demo viewer can see.</p>
+<div class="tools">Dashboard
+<a href="?home=north">North</a><a href="?home=south">South</a>
+<label>Viewer <select><option value="member">Member</option><option value="guest">Guest</option></select></label>
+</div>
+<div class="tools"><input type="search" aria-label="Filter actors" placeholder="Filter by handle or home">
+<button type="button"></button></div>
+<div id="cards" aria-live="polite"></div>
+<footer>Two synthetic Rusa stores · Try Guest to compare permissions. Disconnecting blocks this tab’s peer requests. Local search stays available.</footer>
+</main>
+<script>
+const query = new URLSearchParams(location.search);
+const local = query.get('home')==='south'?'south':'north';
+const peer = local==='north'?'south':'north';
+const names = {north:'North',south:'South'};
+const viewer = document.querySelector('select');
+const filter = document.querySelector('input');
+const toggle = document.querySelector('button');
+const cards = document.querySelector('#cards');
+const rows = {};
+let disconnected=false;
+let active;
+viewer.value=query.get('view')==='guest'?'guest':'member';
+function element(tag,text){
+  const el=document.createElement(tag);
+  el.textContent=text;
+  return el;
+}
+function render(){
+  toggle.textContent=(disconnected?'Reconnect ':'Disconnect ')+names[peer];
+  cards.replaceChildren();
+  for(const id of [local,peer]){
+    const section=element('section','');
+    section.id=id;
+    const bar=element('div','');
+    bar.className='bar';
+    const data=rows[id];
+    const status=element('em',data===null?'Offline':data?'Online':'Loading…');
+    if(data===null)status.className='off';
+    bar.append(element('h2',names[id]),element('small',id===local?'Local':'Peer'),status);
+    section.append(bar);
+    const matches=data?.filter(r=>(`${r.handle} ${id}`).includes(filter.value.trim().toLowerCase()));
+    for(const actor of matches||[]){
+      const row=element('div','');
+      row.className='row';
+      const label=element('div',actor.handle);
+      label.append(element('small',`${names[id]} / ${actor.id}`));
+      row.append(element('b',actor.handle.split('-').map(s=>s[0].toUpperCase()).join('')),label);
+      section.append(row);
+    }
+    if(data===null||matches?.length===0){
+      const note=element('div',data===null?'Instance unavailable. Its actors are hidden.':'No matching actors');
+      note.className='row';
+      section.append(note);
+    }
+    cards.append(section);
+  }
+}
+async function load(id,session){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),2500);
+  if(id===peer&&disconnected)controller.abort();
+  let result;
+  try{
+    const response=await fetch(`${id}?view=${viewer.value}`,{signal:controller.signal});
+    if(!response.ok)throw Error();
+    result=await response.json();
+  }catch{result=null}
+  finally{clearTimeout(timer)}
+  if(session===active){rows[id]=result;render()}
+}
+function refresh(clear){
+  active={};
+  for(const id of [local,peer]){
+    if(clear)delete rows[id];
+    if(id===peer&&disconnected)rows[id]=null;
+    load(id,active);
+  }
+  if(clear||disconnected)render();
+}
+function configure(){
+  for(const link of document.links){
+    const home=new URL(link.href).searchParams.get('home');
+    link.href=`?home=${home}&view=${viewer.value}`;
+    if(home===local)link.setAttribute('aria-current','page');
+  }
+  history.replaceState(null,'',`?home=${local}&view=${viewer.value}`);
+  refresh(true);
+}
+viewer.onchange=configure;
+filter.oninput=render;
+toggle.onclick=()=>{disconnected=!disconnected;refresh(false)};
+configure();
+setInterval(()=>refresh(false),5000);
+</script>
+</html>
