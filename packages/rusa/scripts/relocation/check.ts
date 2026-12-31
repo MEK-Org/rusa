@@ -12,6 +12,10 @@ function open(home: string) {
   const db = new Database(join(dir, home));
   db.pragma("foreign_keys = ON");
   runMigrations(db);
+  if (home === "east")
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS fixture_installs(id TEXT PRIMARY KEY, generation INTEGER NOT NULL, digest TEXT NOT NULL)"
+    );
   return db;
 }
 let source = open("leader");
@@ -27,7 +31,7 @@ try {
     createdAt: new Date().toISOString(),
   };
   local.upsert(root);
-  remote.pointTo({ id: "root", instance: "leader" });
+
   for (const id of ["portable", "native", "busy"]) {
     local.upsert({
       ...root,
@@ -47,34 +51,51 @@ try {
       "INSERT INTO actor_inbox_entries (id,actor_id,source,delivered_at,payload_json) VALUES ('e','busy','test',?, '{}')"
     )
     .run(root.createdAt);
-  assert.throws(() => release(source, "busy", "east"), /History/);
+  assert.throws(() => release(source, target, "busy", "east", 1), /History/);
   assert.ok(local.get("busy"));
-  assert.throws(() => release(source, "native", "east"), /fresh session/);
+  assert.throws(() => release(source, target, "native", "east", 1), /fresh session/);
   assert.equal(local.get("native")?.sessionId, "source-only");
-  const native = release(source, "native", "east", true);
+  assert.throws(() => release(source, target, "portable", "east", 1), /Missing link/);
+  assert.ok(local.get("portable"));
+  remote.pointTo({ id: "root", instance: "leader" });
+  assert.throws(() => release(source, target, "portable", "east", 0), /generation/);
+  const native = release(source, target, "native", "east", 1, true);
   assert.ok(!JSON.stringify(native).includes("source-only"));
   accept(target, "east", native);
   assert.equal(remote.get("native")?.sessionId, undefined);
-  const first = release(source, "portable", "east");
+  const first = release(source, target, "portable", "east", 1);
   assert.equal(local.get("portable"), undefined);
   assert.equal(remote.get("portable"), undefined);
   source.close();
   source = open("leader");
-  assert.throws(() => release(source, "portable", "west"), /Different destination/);
-  const retry = release(source, "portable", "east");
+  assert.throws(() => release(source, target, "portable", "west", 1), /Different destination/);
+  const retry = release(source, target, "portable", "east", 1);
   assert.equal(JSON.stringify(retry), JSON.stringify(first));
   assert.throws(() => accept(target, "west", retry), /Wrong handoff/);
-  accept(target, "east", retry);
+  assert.throws(() => accept(target, "east", { ...retry, generation: 0 }), /generation/);
+  target.exec(
+    "CREATE TRIGGER fail_receipt BEFORE INSERT ON fixture_installs BEGIN SELECT RAISE(ABORT, 'receipt failed'); END"
+  );
+  assert.throws(() => accept(target, "east", retry), /receipt failed/);
+  assert.equal(remote.get("portable"), undefined);
+  target.exec("DROP TRIGGER fail_receipt");
+  assert.equal(accept(target, "east", retry), "installed");
   remote.patch("portable", { title: "After install" });
   target.close();
   target = open("east");
-  assert.throws(() => accept(target, "east", retry), /Already installed/);
+  assert.equal(accept(target, "east", retry), "acknowledged");
+  assert.throws(
+    () => accept(target, "east", { ...retry, record: { ...retry.record, title: "collision" } }),
+    /Conflicting install/
+  );
+  assert.throws(() => accept(target, "east", { ...retry, generation: 2 }), /generation/);
+  console.log(target.prepare("SELECT id, generation FROM fixture_installs ORDER BY id").all());
   const installed = new SqliteActorRepository(target).get("portable");
   assert.equal(installed?.title, "After install");
   assert.equal(installed?.parentId, "root");
   assert.deepEqual(installed?.handles, [{ id: "root" }]);
   assert.deepEqual(installed?.context, { type: "portable", mode: "tail" });
-  assert.deepEqual(installed?.modelConfig, first.modelConfig);
+  assert.deepEqual(installed?.modelConfig, first.record.modelConfig);
   for (const db of [source, target]) {
     assert.deepEqual(db.pragma("foreign_key_check"), []);
     console.log(db.prepare("SELECT id, instance FROM actors ORDER BY id").all());
