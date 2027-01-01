@@ -22,7 +22,11 @@ assume trusted inputs and stable serialization. They are not authorization.
 
 The check prints both placement tables. Native and portable end up local on
 East (null instance), while the actor with inbox work remains on the leader.
-Only empty tail context and explicit fresh native sessions are exercised.
+A saved snapshot blocks release in both brief and tail mode. After each refusal,
+the check reopens both homes and verifies the original actor, snapshot and
+placement. Empty tail context and explicit fresh native sessions can move.
+Destination grants require explicit authorization before any live activation.
+This offline fixture neither authorizes grants nor activates actors.
 The fixture seeds both homes with the previous generation. Native moves from
 zero to one and portable from seven to eight. Release advances the leader's
 generation and blocks eligibility until it verifies the matching East receipt

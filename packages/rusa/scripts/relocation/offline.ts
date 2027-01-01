@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { ActorRecord } from "../../src/actor/actor-record.js";
 import { InstanceActorRepository } from "../../src/db/repositories/instance-actor-repository.js";
+import { DbPortableContextStore } from "../../src/db/repositories/portable-context-repository.js";
 import { ReferenceCacheRepository } from "../../src/db/repositories/reference-cache-repository.js";
 import { SqliteActorRepository } from "../../src/db/repositories/sqlite-actor-repository.js";
 
@@ -50,6 +51,7 @@ export function release(
         record.desiredModelConfig
       )
         throw new Error("Expected sandboxed local actor with explicit pool");
+      if (new DbPortableContextStore(db).find(id)) throw new Error("Snapshot required");
       if (record.context?.type === "portable") {
         if (record.context.mode !== "tail") throw new Error("Snapshot required");
       } else if (!freshNative) throw new Error("Explicit fresh session required");

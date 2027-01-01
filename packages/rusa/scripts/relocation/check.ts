@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { runMigrations } from "../../src/db/migrations/runner.js";
+import { DbPortableContextStore } from "../../src/db/repositories/portable-context-repository.js";
 import { SqliteActorRepository } from "../../src/db/repositories/sqlite-actor-repository.js";
 import { accept, confirm, eligible, release } from "./offline.js";
 
@@ -35,7 +36,7 @@ try {
   };
   local.upsert(root);
 
-  for (const id of ["portable", "native", "busy"]) {
+  for (const id of ["portable", "native", "busy", "saved"]) {
     local.upsert({
       ...root,
       id,
@@ -50,7 +51,7 @@ try {
     for (const db of [source, target])
       db.prepare("INSERT INTO fixture_placement VALUES (?, ?, ?)").run(
         id,
-        id === "portable" ? 7 : 0,
+        id === "portable" || id === "saved" ? 7 : 0,
         db === source ? 1 : 0
       );
     remote.pointTo({ id, instance: "leader" });
@@ -74,6 +75,7 @@ try {
   assert.equal(remote.get("native")?.sessionId, undefined);
   assert.throws(() => release(source, target, "portable", "east", 9), /generation/);
   assert.equal(eligible(source, "portable", 7, "leader"), true);
+  assert.equal(new DbPortableContextStore(source).find("portable"), undefined);
   const first = release(source, target, "portable", "east", 8);
   assert.equal(local.get("portable"), undefined);
   assert.equal(remote.get("portable"), undefined);
@@ -125,6 +127,33 @@ try {
   assert.deepEqual(installed?.handles, [{ id: "root" }]);
   assert.deepEqual(installed?.context, { type: "portable", mode: "tail" });
   assert.deepEqual(installed?.modelConfig, first.record.modelConfig);
+
+  const store = new DbPortableContextStore(source);
+  const snapshot = {
+    ...store.load("saved"),
+    generation: 3,
+    lastFoldedSourceId: "synthetic-id",
+    compactor: { provider: "gemini" as const, model: "example" },
+    brief: { generation: 2, text: "synthetic", updatedAt: root.createdAt },
+  };
+  store.save(snapshot);
+  for (const mode of ["brief", "tail"] as const) {
+    const actors = new SqliteActorRepository(source);
+    actors.patch("saved", { context: { type: "portable", mode } });
+    const before = actors.get("saved");
+    assert.deepEqual(before?.context, { type: "portable", mode });
+    assert.throws(() => release(source, target, "saved", "east", 8), /Snapshot required/);
+    source.close();
+    target.close();
+    source = open("leader");
+    target = open("east");
+    assert.deepEqual(new SqliteActorRepository(source).get("saved"), before);
+    assert.deepEqual(new DbPortableContextStore(source).find("saved"), snapshot);
+    assert.equal(new SqliteActorRepository(target).pointer("saved")?.instance, "leader");
+    assert.equal(new DbPortableContextStore(target).find("saved"), undefined);
+    assert.equal(eligible(source, "saved", 7, "leader"), true);
+    assert.equal(eligible(source, "saved", 8, "east"), false);
+  }
   for (const db of [source, target]) {
     assert.deepEqual(db.pragma("foreign_key_check"), []);
     console.log(db.prepare("SELECT id, instance FROM actors ORDER BY id").all());
