@@ -14,7 +14,15 @@ function open(home: string) {
   db.pragma("foreign_keys = ON");
   runMigrations(db);
   db.exec(
-    "CREATE TABLE IF NOT EXISTS fixture_placement(id TEXT PRIMARY KEY, generation INTEGER NOT NULL, ready INTEGER NOT NULL)"
+    `CREATE TABLE IF NOT EXISTS fixture_placement(
+       id TEXT PRIMARY KEY, generation INTEGER NOT NULL, ready INTEGER NOT NULL,
+       held INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE TRIGGER IF NOT EXISTS hold_relocation BEFORE INSERT ON actors
+     WHEN NEW.instance IS NULL AND EXISTS (
+       SELECT 1 FROM fixture_placement WHERE id = NEW.id AND (held = 1 OR ready = 0)
+     )
+     BEGIN SELECT RAISE(ABORT, 'Relocation held'); END`
   );
   if (home === "east")
     db.exec(
@@ -49,7 +57,7 @@ try {
         : { context: { type: "portable" as const, mode: "tail" as const } }),
     });
     for (const db of [source, target])
-      db.prepare("INSERT INTO fixture_placement VALUES (?, ?, ?)").run(
+      db.prepare("INSERT INTO fixture_placement(id, generation, ready) VALUES (?, ?, ?)").run(
         id,
         id === "portable" || id === "saved" ? 7 : 0,
         db === source ? 1 : 0
@@ -94,14 +102,31 @@ try {
   );
   assert.throws(() => accept(target, "east", retry), /receipt failed/);
   assert.equal(remote.get("portable"), undefined);
+  assert.throws(
+    () => remote.upsert({ ...retry.record, executionConfig: undefined }),
+    /Relocation held/
+  );
   target.exec("DROP TRIGGER fail_receipt");
   assert.equal(accept(target, "east", retry), "installed");
-  remote.patch("portable", { title: "After install" });
+  // Seed a local edit directly. Repository patch also performs a full upsert.
+  target.prepare("UPDATE actors SET title = ? WHERE id = ?").run("After install", "portable");
   target.close();
   target = open("east");
   source.close();
   source = open("leader");
   assert.equal(eligible(source, "portable", 8, "east"), false);
+  const reopened = new SqliteActorRepository(target);
+  assert.equal(reopened.get("portable")?.title, "After install");
+  // Exercise the full-row write used by ordinary reinstall, without a runtime.
+  const stale = { ...retry.record, executionConfig: undefined };
+  assert.throws(() => reopened.upsert(stale), /Relocation held/);
+  assert.throws(() => new SqliteActorRepository(source).upsert(stale), /Relocation held/);
+  target.close();
+  target = open("east");
+  source.close();
+  source = open("leader");
+  assert.equal(new SqliteActorRepository(source).pointer("portable")?.instance, "east");
+  assert.equal(new SqliteActorRepository(target).get("portable")?.title, "After install");
   assert.equal(accept(target, "east", retry), "acknowledged");
   assert.throws(() => confirm(source, target, "portable", 7), /generation/);
   target.exec("SAVEPOINT missing; DELETE FROM fixture_installs WHERE id = 'portable'");
@@ -127,6 +152,11 @@ try {
   assert.deepEqual(installed?.handles, [{ id: "root" }]);
   assert.deepEqual(installed?.context, { type: "portable", mode: "tail" });
   assert.deepEqual(installed?.modelConfig, first.record.modelConfig);
+
+  assert.throws(() => new SqliteActorRepository(source).upsert(stale), /Relocation held/);
+  const control = new SqliteActorRepository(source);
+  control.patch("busy", { title: "Unrelated edit" });
+  assert.equal(control.get("busy")?.title, "Unrelated edit");
 
   const store = new DbPortableContextStore(source);
   const snapshot = {

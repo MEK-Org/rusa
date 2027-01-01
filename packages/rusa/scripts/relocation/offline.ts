@@ -69,10 +69,9 @@ export function release(
         executionConfig: { executionTarget: destination },
       };
       checkPointers(new SqliteActorRepository(target), moved);
-      db.prepare("UPDATE fixture_placement SET generation = ?, ready = 0 WHERE id = ?").run(
-        generation,
-        id
-      );
+      db.prepare(
+        "UPDATE fixture_placement SET generation = ?, ready = 0, held = 1 WHERE id = ?"
+      ).run(generation, id);
       actors.handOver({ id, instance: destination }, moved);
       return { generation, record: moved };
     })
@@ -119,6 +118,7 @@ export function accept(
         record.id
       );
       actors.upsert({ ...record, executionConfig: undefined });
+      db.prepare("UPDATE fixture_placement SET held = 1 WHERE id = ?").run(record.id);
       db.prepare("INSERT INTO fixture_installs VALUES (?, ?, ?)").run(
         record.id,
         generation,

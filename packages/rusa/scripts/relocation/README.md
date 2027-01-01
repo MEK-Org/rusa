@@ -36,3 +36,13 @@ pass the fixture predicate. This predicate has no connection to a live scheduler
 There is no transport, live admission barrier, repeated move, provider launch,
 history or file transfer. The fixture assumes trusted records, fixed home names
 and prearranged links. This is a storage experiment pending #1021 and #1199.
+
+The temporary databases reject ordinary full-row upserts while a destination
+is waiting for install and on both sides after their respective handoff writes.
+Only the install transaction opens the destination for its initial write.
+Confirmation proves receipt and leaves these holds in place. Repository patches
+also use upsert, so the check seeds a destination title with a targeted SQL
+update. It verifies the stale reinstall is refused, reopens both stores and
+retries the original handoff. Unrelated actors remain writable. This fixture
+guard covers full-row replacement only. It does not block direct updates,
+startup, registration, resume or dispatch in a running system.
