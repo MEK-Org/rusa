@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { runMigrations } from "../../src/db/migrations/runner.js";
 import { DbPortableContextStore } from "../../src/db/repositories/portable-context-repository.js";
 import { SqliteActorRepository } from "../../src/db/repositories/sqlite-actor-repository.js";
-import { accept, confirm, eligible, release } from "./offline.js";
+import { accept, confirm, eligible, install, release } from "./offline.js";
 
 const dir = mkdtempSync(join(tmpdir(), "move-"));
 function open(home: string) {
@@ -50,6 +50,7 @@ try {
       id,
       parentId: "root",
       charter: "Work",
+      title: "Original",
       handles: [{ id: "root" }],
       modelConfig: [{ provider: "codex", model: "example" }],
       ...(id === "native"
@@ -108,15 +109,14 @@ try {
   );
   target.exec("DROP TRIGGER fail_receipt");
   assert.equal(accept(target, "east", retry), "installed");
-  // Seed a local edit directly. Repository patch also performs a full upsert.
-  target.prepare("UPDATE actors SET title = ? WHERE id = ?").run("After install", "portable");
+  assert.throws(() => remote.patch("portable", { title: "Pending" }), /Relocation held/);
   target.close();
   target = open("east");
   source.close();
   source = open("leader");
   assert.equal(eligible(source, "portable", 8, "east"), false);
   const reopened = new SqliteActorRepository(target);
-  assert.equal(reopened.get("portable")?.title, "After install");
+  assert.equal(reopened.get("portable")?.title, "Original");
   // Exercise the full-row write used by ordinary reinstall, without a runtime.
   const stale = { ...retry.record, executionConfig: undefined };
   assert.throws(() => reopened.upsert(stale), /Relocation held/);
@@ -126,13 +126,20 @@ try {
   source.close();
   source = open("leader");
   assert.equal(new SqliteActorRepository(source).pointer("portable")?.instance, "east");
-  assert.equal(new SqliteActorRepository(target).get("portable")?.title, "After install");
+  assert.equal(new SqliteActorRepository(target).get("portable")?.title, "Original");
   assert.equal(accept(target, "east", retry), "acknowledged");
   assert.throws(() => confirm(source, target, "portable", 7), /generation/);
   target.exec("SAVEPOINT missing; DELETE FROM fixture_installs WHERE id = 'portable'");
   assert.throws(() => confirm(source, target, "portable", 8), /Missing prior install/);
   assert.equal(eligible(source, "portable", 8, "east"), false);
   target.exec("ROLLBACK TO missing; RELEASE missing");
+  target.exec(
+    "CREATE TRIGGER fail_unlock BEFORE UPDATE OF held ON fixture_placement BEGIN SELECT RAISE(ABORT, 'unlock failed'); END"
+  );
+  assert.throws(() => confirm(source, target, "portable", 8), /unlock failed/);
+  assert.equal(eligible(source, "portable", 8, "east"), true);
+  assert.throws(() => new SqliteActorRepository(target).upsert(stale), /Relocation held/);
+  target.exec("DROP TRIGGER fail_unlock");
   confirm(source, target, "portable", 8);
   source.close();
   source = open("leader");
@@ -145,6 +152,19 @@ try {
     /Conflicting install/
   );
   assert.throws(() => accept(target, "east", { ...retry, generation: 9 }), /generation/);
+  const east = new SqliteActorRepository(target);
+  east.patch("portable", { title: "After install" });
+  assert.equal(east.get("portable")?.title, "After install");
+  target.exec("SAVEPOINT reset_title");
+  east.patch("portable", { title: "Original" });
+  assert.equal(east.get("portable")?.title, "Original");
+  target.exec("ROLLBACK TO reset_title; RELEASE reset_title");
+  assert.equal(east.get("portable")?.title, "After install");
+  assert.throws(() => install(target, stale), /Missing source pointer/);
+  target.close();
+  target = open("east");
+  assert.equal(new SqliteActorRepository(target).get("portable")?.title, "After install");
+  assert.equal(accept(target, "east", retry), "acknowledged");
   console.log(target.prepare("SELECT id, generation FROM fixture_installs ORDER BY id").all());
   const installed = new SqliteActorRepository(target).get("portable");
   assert.equal(installed?.title, "After install");

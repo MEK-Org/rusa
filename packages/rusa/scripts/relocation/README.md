@@ -37,12 +37,15 @@ There is no transport, live admission barrier, repeated move, provider launch,
 history or file transfer. The fixture assumes trusted records, fixed home names
 and prearranged links. This is a storage experiment pending #1021 and #1199.
 
-The temporary databases reject ordinary full-row upserts while a destination
-is waiting for install and on both sides after their respective handoff writes.
-Only the install transaction opens the destination for its initial write.
-Confirmation proves receipt and leaves these holds in place. Repository patches
-also use upsert, so the check seeds a destination title with a targeted SQL
-update. It verifies the stale reinstall is refused, reopens both stores and
-retries the original handoff. Unrelated actors remain writable. This fixture
-guard covers full-row replacement only. It does not block direct updates,
-startup, registration, resume or dispatch in a running system.
+The fixture holds full-row writes on the released source and the pending
+destination. Confirmation commits on the source before clearing the destination
+hold. A failure between commits leaves East eligible in the fixture with edits
+still held until confirmation is retried. Both runtimes must stay stopped.
+
+The offline install operation checks for a source pointer and promotes it in
+one immediate transaction. An identical receipt retry acknowledges without
+writing. After confirmation East can patch a title, including restoring its
+original value. The check rolls that reset back and attempts a stale install
+from the same edited state, then verifies the edit after reopen and retry.
+Raw upserts after confirmation and direct SQL updates bypass the install check.
+No running system uses this fixture for startup, registration, resume or install.

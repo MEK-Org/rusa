@@ -86,6 +86,16 @@ function checkPointers(actors: SqliteActorRepository, record: ActorRecord) {
   }
 }
 
+// Only a projection still pointing to the source can be promoted.
+// Inside accept this runs under its immediate transaction, after retry handling.
+export function install(db: Database.Database, record: ActorRecord) {
+  db.transaction(() => {
+    const actors = new SqliteActorRepository(db);
+    checkPointers(actors, record);
+    actors.upsert({ ...record, executionConfig: undefined });
+  }).immediate();
+}
+
 export function accept(
   db: Database.Database,
   home: string,
@@ -112,12 +122,11 @@ export function accept(
           throw new Error("Conflicting install");
         return "acknowledged";
       }
-      checkPointers(actors, record);
       db.prepare("UPDATE fixture_placement SET generation = ?, ready = 1 WHERE id = ?").run(
         generation,
         record.id
       );
-      actors.upsert({ ...record, executionConfig: undefined });
+      install(db, record);
       db.prepare("UPDATE fixture_placement SET held = 1 WHERE id = ?").run(record.id);
       db.prepare("INSERT INTO fixture_installs VALUES (?, ?, ?)").run(
         record.id,
@@ -154,6 +163,9 @@ export function confirm(
       source.prepare("UPDATE fixture_placement SET ready = 1 WHERE id = ?").run(id);
     })
     .immediate();
+  // Clear the destination hold only after source confirmation commits.
+  // A stop between commits leaves edits held until confirmation is retried.
+  target.prepare("UPDATE fixture_placement SET held = 0 WHERE id = ?").run(id);
 }
 
 export function eligible(source: Database.Database, id: string, generation: number, home: string) {
