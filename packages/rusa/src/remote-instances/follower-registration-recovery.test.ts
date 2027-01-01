@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,12 +28,14 @@ import {
 } from "./follower-hub.js";
 import { FollowerInstance } from "./follower-instance.js";
 import { registerFollowerRegistrationRecovery } from "./follower-registration-recovery.js";
+import { readRunMaterial, runMaterialListener } from "./leader-run-material.js";
 import {
   INSTANCE_PROTOCOL_VERSION,
   type ProviderFactory,
   WORKSPACE_SWEEP_CAPABILITY,
 } from "./protocol.js";
 import { RemoteInstance } from "./remote-instance.js";
+import { FollowerRunMaterial, RUN_MATERIAL_ROOT, RunMaterialStore } from "./run-material.js";
 
 const homes: string[] = [];
 const hubs: FollowerHub[] = [];
@@ -347,10 +349,17 @@ describe("follower registration recovery", () => {
     actors.upsert(root);
     actors.upsert(worker);
 
-    const createMesh = (
-      hub: FollowerHub,
-      lifecycle: Array<{ type: "start" | "end"; runId: string; terminal?: unknown }>
-    ) => {
+    type Lifecycle = Array<{
+      type: "start" | "end";
+      runId: string;
+      material?: { version: 1; host: string };
+      terminal?: unknown;
+    }>;
+    // Each leader opens the material store under its home, as start does, so
+    // the replacement leader reads what the first one left there (#1418).
+    const leaderMaterialRoot = join(home, "leader", RUN_MATERIAL_ROOT);
+    const createMesh = (hub: FollowerHub, lifecycle: Lifecycle) => {
+      const leaderMaterial = new RunMaterialStore(leaderMaterialRoot);
       const mesh = new ActorMesh({
         actors,
         principals,
@@ -364,9 +373,12 @@ describe("follower registration recovery", () => {
         createActor: (context) => {
           const target = context.record.executionConfig?.executionTarget;
           if (!target) throw new Error("retained-runtime fixture worker lacks a follower target");
+          context.lifecycle.add(
+            runMaterialListener(context.record.id, leaderMaterial, () => {}, log)
+          );
           context.lifecycle.add({
             onStart: (event) => {
-              lifecycle.push({ type: "start", runId: event.runId });
+              lifecycle.push({ type: "start", runId: event.runId, material: event.material });
             },
             onEnd: (event) => {
               lifecycle.push({ type: "end", runId: event.runId, terminal: event.terminal });
@@ -399,14 +411,17 @@ describe("follower registration recovery", () => {
     let hub = new FollowerHub(token, { logger: log });
     hubs.push(hub);
     let origin = await hub.listen("127.0.0.1", 0);
-    const firstLifecycle: Array<{ type: "start" | "end"; runId: string; terminal?: unknown }> = [];
+    const firstLifecycle: Lifecycle = [];
     const firstMesh = createMesh(hub, firstLifecycle);
     const events: FollowerEvent[] = [];
+    const followerHome = join(home, "follower");
+    const followerMaterial = new FollowerRunMaterial(followerHome);
     const follower = new FollowerInstance(
-      join(home, "follower"),
+      followerHome,
       false,
       (event) => events.push(event),
-      provider
+      provider,
+      { material: followerMaterial.options }
     );
     followers.push(follower);
 
@@ -423,13 +438,13 @@ describe("follower registration recovery", () => {
         pid: process.pid,
         generation: "retained-generation",
         protocolVersion: INSTANCE_PROTOCOL_VERSION,
+        boundedExecution: followerMaterial.offer,
       };
       const response = await post(address, "/register", body);
       expect(response.status).toBe(200);
-      return {
-        id: "retained-follower",
-        ...((await response.json()) as { session: string }),
-      };
+      const reply = (await response.json()) as { session: string; boundedExecution?: unknown };
+      expect(followerMaterial.accept(reply.boundedExecution)).toBe(true);
+      return { id: "retained-follower", session: reply.session };
     };
     const pump = async (
       address: string,
@@ -523,7 +538,7 @@ describe("follower registration recovery", () => {
     hub = new FollowerHub(token, { logger: log });
     hubs.push(hub);
     origin = await hub.listen("127.0.0.1", 0);
-    const secondLifecycle: Array<{ type: "start" | "end"; runId: string; terminal?: unknown }> = [];
+    const secondLifecycle: Lifecycle = [];
     createMesh(hub, secondLifecycle);
     const replacementRecords = records.length;
 
@@ -598,9 +613,12 @@ describe("follower registration recovery", () => {
     // A has already closed when the displaced provider run finally reports.
     expect(firstLifecycle.filter((event) => event.type === "end")).toEqual([
       expect.objectContaining({
+        // The disconnect is still booked as this failed result; only its
+        // synthesized mark says its output is the leader's own diagnostic (#1418).
         terminal: {
           kind: "result",
           result: { success: false, output: "Remote actor exited (-1)", exitCode: -1 },
+          synthesized: true,
         },
       }),
     ]);
@@ -633,6 +651,47 @@ describe("follower registration recovery", () => {
       seenAt: expect.any(Date),
       handledAt: null,
     });
+
+    // The displaced run's output is the host's, not A's disconnect diagnostic
+    // (#1418). Both stores are reopened, and the read goes under the original
+    // actor, run and host binding.
+    const [displaced] = firstLifecycle.filter((event) => event.type === "start");
+    if (!displaced?.material) throw new Error("expected the displaced run to be bound");
+    expect(displaced.material).toEqual({ version: 1, host: "retained-follower" });
+    const hostStore = new RunMaterialStore(join(followerHome, RUN_MATERIAL_ROOT));
+    // Pinned to the fixture: the displaced provider run's own output plus the
+    // follower's interruption marker, so a host holding anything else fails.
+    const displacedOutput = "old-leader-run\n[Task interrupted by responsive-notification]";
+    const original = hostStore.read(worker.id, displaced.runId, "output");
+    if (original.status !== "ok") throw new Error(`expected host output, got ${original.status}`);
+    expect(original.content.toString("utf8")).toBe(displacedOutput);
+    expect(original.bytes).toBe(60);
+    expect(original.sha256).toBe(createHash("sha256").update(displacedOutput).digest("hex"));
+    const hostCalls: string[] = [];
+    const read = await readRunMaterial(
+      {
+        binding: (actorId, runId) =>
+          actorId === worker.id && runId === displaced.runId ? displaced.material : undefined,
+        local: new RunMaterialStore(leaderMaterialRoot),
+        remote: async (host, actorId, request) => {
+          hostCalls.push(host);
+          return hostStore.read(actorId, request.runId, request.kind, request.attempt);
+        },
+      },
+      worker.id,
+      displaced.runId,
+      "output"
+    );
+    expect(read).toEqual({
+      status: 200,
+      body: {
+        output: displacedOutput,
+        bytes: 60,
+        sha256: original.sha256,
+        source: "host",
+      },
+    });
+    expect(hostCalls).toEqual(["retained-follower"]);
   }, 15_000);
 
   it("releases a held recovery wake and preempt when the follower never reports state (#963)", async () => {
